@@ -1,0 +1,663 @@
+package controller
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"wheelplay-go/internal/airplay"
+	"wheelplay-go/internal/bplist"
+	"wheelplay-go/internal/iap2"
+	"wheelplay-go/internal/web"
+)
+
+// Status mirrors CarPlayStatus.kt.
+type Status struct {
+	Phase string
+	Error string
+}
+
+// Status phases.
+const (
+	PhaseIdle             = "idle"
+	PhaseDiscoveringMfi   = "discovering-mfi"
+	PhaseMfiReady         = "mfi-ready"
+	PhaseStartingHotspot  = "starting-hotspot"
+	PhaseHotspotReady     = "hotspot-ready"
+	PhaseWaitingPhone     = "waiting-for-paired-iphone"
+	PhaseConnectingBT     = "connecting-bluetooth"
+	PhaseRunningWireless  = "running-wireless"
+	PhaseWirelessActive   = "wireless-active"
+	PhaseWirelessFallback = "wireless-active-fallback"
+	PhaseControlEnded     = "control-ended"
+	PhaseFailed           = "failed"
+)
+
+// Timing constants (CarPlayController.kt / WirelessStartupPolicy.kt).
+const (
+	IAP2IPhoneUUID         = "00000000-deca-fade-deca-deafdecacafe"
+	WirelessUplinkWait     = 15 * time.Second
+	FirstTCPTimeout        = 30 * time.Second
+	WirelessHandoffTimeout = 45 * time.Second
+	RFCOMMConnectTimeout   = 15 * time.Second
+	StableSessionMillis    = 60 * time.Second
+	MaxStartupRetries      = 5
+	ControllerCloseTimeout = 4 * time.Second
+)
+
+// TransportOpener opens the Bluetooth iAP2 byte transport to the iPhone.
+type TransportOpener interface {
+	Open(address string, timeout time.Duration) (iap2.DuplexStream, error)
+}
+
+// HotspotInfo describes the accessory's hotspot side.
+type HotspotInfo struct {
+	SSID         string
+	Passphrase   string
+	Channel      byte
+	SecurityType byte
+	HostAddress  net.IP
+}
+
+// HotspotProvider validates and reports the hotspot side.
+type HotspotProvider interface {
+	Current() (HotspotInfo, error)
+}
+
+// StatusListener receives status updates.
+type StatusListener func(Status)
+
+// UplinkAdapter reports STA association (radio.Uplink satisfies it).
+type UplinkAdapter interface {
+	IsAssociated() bool
+	AwaitAssociation(timeout time.Duration, cancel func() bool) bool
+}
+
+// Controller is the wireless CarPlay state machine (CarPlayController.kt).
+type Controller struct {
+	cfg       *airplay.Config
+	identity  *airplay.Identity
+	pairings  *airplay.PairingStore
+	mfi       airplay.MfiAuthenticator
+	uplink    UplinkAdapter
+	opener    TransportOpener
+	hotspot   HotspotProvider
+	report    StatusListener
+	session   *web.Session
+	sink      *Sink
+	media     *airplay.MediaEngine
+	airplayLn *airplay.Listener
+	logger    func(string)
+
+	BluetoothAddress string // paired iPhone address for the opener
+
+	mu               sync.Mutex
+	closed           bool
+	generation       uint64
+	handoffRequested bool
+	tunnelReady      bool
+	activeReported   bool
+	fallbackReported bool
+	frameRendered    atomic.Bool
+	btSession        *iap2.Iap2Session
+	btStream         iap2.DuplexStream
+	tunnelSession    *iap2.Iap2Session
+	recoveryBudget   int
+	phase            string
+	firstTCPTimer    *time.Timer
+	stopCh           chan struct{}
+	touchQueue       *TouchDispatchQueue
+	activeSession    *airplay.Session
+}
+
+// bridgeTransport adapts the AirPlay tunnel bridge to an iAP2 duplex stream.
+type bridgeTransport struct{ bridge *airplay.TunnelBridge }
+
+func (b bridgeTransport) Send(data []byte) error { return b.bridge.Send(data) }
+
+func (b bridgeTransport) Recv(maxBytes int, timeout time.Duration) ([]byte, error) {
+	out, err := b.bridge.Recv(maxBytes, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil // timeout
+	}
+	return out, nil
+}
+
+func (b bridgeTransport) Close() error { b.bridge.Close(); return nil }
+
+// NewController builds the controller and its media engine.
+func NewController(cfg *airplay.Config, identity *airplay.Identity, pairings *airplay.PairingStore, mfi airplay.MfiAuthenticator, uplink UplinkAdapter, opener TransportOpener, hotspot HotspotProvider, session *web.Session, sink *Sink, micEnabled bool, report StatusListener, logger func(string)) *Controller {
+	if logger == nil {
+		logger = func(string) {}
+	}
+	media := airplay.NewMediaEngine(cfg, sink, micEnabled, mfi, logger)
+	c := &Controller{
+		cfg:            cfg,
+		identity:       identity,
+		pairings:       pairings,
+		mfi:            mfi,
+		uplink:         uplink,
+		opener:         opener,
+		hotspot:        hotspot,
+		report:         report,
+		session:        session,
+		sink:           sink,
+		media:          media,
+		logger:         logger,
+		recoveryBudget: MaxStartupRetries,
+		phase:          PhaseIdle,
+		stopCh:         make(chan struct{}),
+		touchQueue:     NewTouchDispatchQueue(),
+	}
+	media.SetIapTunnelHandler(func(bridge *airplay.TunnelBridge) bool {
+		return c.openTunnelControl(bridge)
+	})
+	return c
+}
+
+func (c *Controller) setStatus(phase, errText string) {
+	c.mu.Lock()
+	c.phase = phase
+	c.mu.Unlock()
+	c.logger("status: " + phase)
+	if c.report != nil {
+		c.report(Status{Phase: phase, Error: errText})
+	}
+	if c.session != nil {
+		switch phase {
+		case PhaseWirelessActive, PhaseWirelessFallback:
+			c.session.SetStreaming(true)
+		case PhaseFailed, PhaseControlEnded, PhaseIdle:
+			c.session.SetStreaming(false)
+		}
+		c.session.SetStage(friendlyStage(phase, errText))
+	}
+}
+
+func friendlyStage(phase, errText string) string {
+	switch phase {
+	case PhaseDiscoveringMfi:
+		return "正在准备 MFi 认证…"
+	case PhaseMfiReady:
+		return "MFi 认证就绪"
+	case PhaseStartingHotspot:
+		return "正在准备热点…"
+	case PhaseHotspotReady:
+		return "热点就绪，等待 iPhone"
+	case PhaseWaitingPhone:
+		return "等待已配对的 iPhone"
+	case PhaseConnectingBT:
+		return "正在连接 iPhone 蓝牙…"
+	case PhaseRunningWireless:
+		return "无线 CarPlay 建立中…"
+	case PhaseWirelessActive:
+		return "CarPlay 已连接"
+	case PhaseWirelessFallback:
+		return "CarPlay 已连接（蓝牙控制回退）"
+	case PhaseControlEnded:
+		return "控制通道已断开"
+	case PhaseFailed:
+		if strings.Contains(errText, "Failed") {
+			return "连接中断，正在重试…"
+		}
+		return "连接失败：" + errText
+	}
+	return "等待连接 iPhone"
+}
+
+// Start begins the wireless bring-up on a background goroutine.
+func (c *Controller) Start() {
+	go c.runWireless(1)
+}
+
+func (c *Controller) stale(generation uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed || c.generation != generation
+}
+
+// runWireless is the bring-up sequence (CarPlayController.runWireless).
+func (c *Controller) runWireless(generation uint64) {
+	c.setStatus(PhaseDiscoveringMfi, "")
+	if c.mfi == nil {
+		c.fail(generation, "MFi coprocessor client is unavailable", false)
+		return
+	}
+	c.setStatus(PhaseMfiReady, "")
+	c.setStatus(PhaseWaitingPhone, "")
+
+	// 1. Wait for STA association before Bluetooth (single-radio channel
+	// settles first; internet reachability is not required).
+	if c.uplink != nil && !c.uplink.IsAssociated() {
+		c.uplink.AwaitAssociation(WirelessUplinkWait, func() bool { return c.stale(generation) })
+	}
+	if c.stale(generation) {
+		return
+	}
+
+	// 2. Validate the hotspot side.
+	hotspot, err := c.hotspot.Current()
+	if err != nil {
+		c.fail(generation, err.Error(), true)
+		return
+	}
+	c.setStatus(PhaseHotspotReady, hotspot.SSID)
+
+	// 3. Bind the AirPlay listener on the hotspot address.
+	if err := c.startAirPlayListener(hotspot, generation); err != nil {
+		c.fail(generation, err.Error(), true)
+		return
+	}
+
+	// 4. Bluetooth transport + iAP2 wireless control.
+	c.setStatus(PhaseConnectingBT, "")
+	stream, err := c.opener.Open(c.BluetoothAddress, RFCOMMConnectTimeout)
+	if err != nil {
+		c.fail(generation, err.Error(), false)
+		return
+	}
+	c.mu.Lock()
+	c.btStream = stream
+	c.mu.Unlock()
+	btSession, err := iap2.OpenSession(stream, iap2.SessionConfig{}, c.logger)
+	if err != nil {
+		c.fail(generation, "iAP2 蓝牙链路建立失败: "+err.Error(), true)
+		return
+	}
+	c.mu.Lock()
+	c.btSession = btSession
+	c.mu.Unlock()
+	c.setStatus(PhaseRunningWireless, "")
+
+	// 5. Wireless control loop on the Bluetooth channel (5 min timeout).
+	endpoint := c.endpointFor(hotspot)
+	result := iap2.RunWirelessControl(btSession, c.identification(), c.mfi, endpoint, 300*time.Second, iap2.ControlCallbacks{
+		BeforeStartSession: func() error {
+			if c.stale(generation) {
+				return errors.New("controller closed")
+			}
+			return nil
+		},
+		OnStartSessionSent: func() { c.armFirstTCPWatchdog(generation) },
+		OnReady:            func() {},
+		OnIncoming: func(frame *iap2.CsmFrame) {
+			c.logger(fmt.Sprintf("iap2 frame %#x forwarded (%d bytes)", frame.MessageID, len(frame.Body)))
+		},
+	})
+	if c.stale(generation) {
+		return
+	}
+	if result.Terminal == iap2.TerminalChannelClosed {
+		c.mu.Lock()
+		inProgress := c.handoffRequested
+		c.mu.Unlock()
+		if !inProgress {
+			c.fail(generation, "Wireless CarPlay control channel closed before tunnel iAP2 ready", true)
+		}
+		return
+	}
+	if result.Terminal == iap2.TerminalTimedOut {
+		c.setStatus(PhaseControlEnded, "蓝牙控制通道超时")
+	}
+}
+
+func (c *Controller) identification() iap2.IdentificationInfo {
+	return iap2.IdentificationInfo{
+		Name:            c.cfg.DeviceName,
+		Model:           c.cfg.Model,
+		Manufacturer:    c.cfg.Manufacturer,
+		SerialNumber:    c.identity.PairingID,
+		FirmwareVersion: "1.0",
+		HardwareVersion: "1.0",
+		BluetoothMac:    c.identity.BluetoothMac(),
+		WirelessSSID:    c.cfg.DeviceName,
+	}
+}
+
+func (c *Controller) endpointFor(hotspot HotspotInfo) *iap2.WirelessCarPlayEndpoint {
+	return &iap2.WirelessCarPlayEndpoint{
+		SSID:          hotspot.SSID,
+		Passphrase:    hotspot.Passphrase,
+		Channel:       hotspot.Channel,
+		IPAddresses:   []string{hotspot.HostAddress.String()},
+		SecurityType:  hotspot.SecurityType,
+		AirPlayPort:   c.cfg.Port,
+		DeviceID:      c.cfg.DeviceID,
+		PublicKey:     c.identity.PublicKeyHex(),
+		SourceVersion: c.cfg.SourceVersion,
+	}
+}
+
+func (c *Controller) startAirPlayListener(hotspot HotspotInfo, generation uint64) error {
+	c.mu.Lock()
+	if c.airplayLn != nil {
+		c.mu.Unlock()
+		return nil
+	}
+	listener := airplay.NewListener(c.cfg, c.identity, c.pairings, c.mfi, c.sessionListener(generation), c.media, c.logger)
+	c.airplayLn = listener
+	c.mu.Unlock()
+	go func() {
+		if err := listener.Serve(hotspot.HostAddress, c.cfg.Port); err != nil {
+			c.logger("airplay listener ended: " + err.Error())
+		}
+	}()
+	return nil
+}
+
+func (c *Controller) sessionListener(generation uint64) airplay.SessionListener {
+	adapter := &airplay.ListenerAdapter{}
+	adapter.OnSessionActiveFn = func(s *airplay.Session) {
+		c.mu.Lock()
+		c.activeSession = s
+		c.mu.Unlock()
+		// Budget resets after a stable session.
+		time.AfterFunc(StableSessionMillis, func() {
+			c.mu.Lock()
+			if !c.closed && c.generation == generation && c.activeSession == s {
+				c.recoveryBudget = MaxStartupRetries
+			}
+			c.mu.Unlock()
+		})
+	}
+	adapter.OnSessionEndedFn = func(s *airplay.Session) {
+		c.mu.Lock()
+		if c.activeSession == s {
+			c.activeSession = nil
+		}
+		c.mu.Unlock()
+	}
+	adapter.OnVideoFrameFn = func(s *airplay.Session) {
+		c.frameRendered.Store(true)
+	}
+	adapter.OnCommandFn = func(s *airplay.Session, typ string, params *bplist.Dict) {
+		lower := strings.ToLower(typ)
+		if lower == "disablebluetooth" || lower == "disable-bluetooth" {
+			c.beginHandoff(generation)
+		}
+	}
+	adapter.OnTransportErrorFn = func(message string) {
+		c.logger("airplay transport error: " + message)
+	}
+	return adapter
+}
+
+// beginHandoff handles the iPhone's disableBluetooth command.
+func (c *Controller) beginHandoff(generation uint64) {
+	c.mu.Lock()
+	if c.handoffRequested {
+		c.mu.Unlock()
+		return
+	}
+	c.handoffRequested = true
+	c.mu.Unlock()
+	time.AfterFunc(WirelessHandoffTimeout, func() {
+		c.mu.Lock()
+		if c.closed || c.generation != generation || c.tunnelReady || !c.handoffRequested {
+			c.mu.Unlock()
+			return
+		}
+		rendered := c.frameRendered.Load()
+		btAlive := c.btSession != nil && !c.btSession.Link().IsDead()
+		c.mu.Unlock()
+		if rendered && btAlive {
+			// Fallback: keep Bluetooth control alive with the video.
+			c.mu.Lock()
+			c.fallbackReported = true
+			c.mu.Unlock()
+			c.setStatus(PhaseWirelessFallback, "")
+			return
+		}
+		c.fail(generation, "Wireless CarPlay handoff timed out waiting for tunnel iAP2", true)
+	})
+}
+
+// openTunnelControl runs the second iAP2 control session over the AirPlay
+// data stream (startWirelessTunnelControl), without a deadline.
+func (c *Controller) openTunnelControl(bridge *airplay.TunnelBridge) bool {
+	c.mu.Lock()
+	generation := c.generation
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return false
+	}
+	session, err := iap2.OpenSession(bridgeTransport{bridge}, iap2.SessionConfig{Tunnel: true}, c.logger)
+	if err != nil {
+		return false
+	}
+	c.mu.Lock()
+	c.tunnelSession = session
+	c.mu.Unlock()
+	go func() {
+		result := iap2.RunWirelessControl(session, c.identification(), c.mfi, c.endpointForTunnel(), iap2.NoTimeout, iap2.ControlCallbacks{
+			OnReady: func() {
+				c.mu.Lock()
+				c.tunnelReady = true
+				c.mu.Unlock()
+				c.completeHandoff(generation)
+			},
+			OnIncoming: func(frame *iap2.CsmFrame) {
+				c.logger(fmt.Sprintf("tunnel iap2 frame %#x (%d bytes)", frame.MessageID, len(frame.Body)))
+			},
+		})
+		if result.Terminal == iap2.TerminalChannelClosed {
+			c.mu.Lock()
+			fallback := c.fallbackReported
+			c.mu.Unlock()
+			if !fallback {
+				c.fail(generation, "Wireless iAP2 tunnel closed", true)
+			}
+		}
+	}()
+	return true
+}
+
+func (c *Controller) endpointForTunnel() *iap2.WirelessCarPlayEndpoint {
+	hotspot, err := c.hotspot.Current()
+	if err != nil {
+		return &iap2.WirelessCarPlayEndpoint{AirPlayPort: c.cfg.Port, DeviceID: c.cfg.DeviceID,
+			PublicKey: c.identity.PublicKeyHex(), SourceVersion: c.cfg.SourceVersion}
+	}
+	return c.endpointFor(hotspot)
+}
+
+// completeHandoff closes the Bluetooth bootstrap once the tunnel is ready.
+func (c *Controller) completeHandoff(generation uint64) {
+	c.mu.Lock()
+	if c.closed || c.generation != generation || !c.handoffRequested {
+		c.mu.Unlock()
+		return
+	}
+	first := !c.activeReported
+	c.activeReported = true
+	c.mu.Unlock()
+	if first {
+		c.closeBluetooth()
+		c.setStatus(PhaseWirelessActive, "")
+	}
+}
+
+func (c *Controller) closeBluetooth() {
+	c.mu.Lock()
+	session := c.btSession
+	stream := c.btStream
+	c.btSession = nil
+	c.btStream = nil
+	c.mu.Unlock()
+	if session != nil {
+		session.Close()
+	}
+	if stream != nil {
+		_ = stream.Close()
+	}
+}
+
+// armFirstTCPWatchdog starts the 30 s no-AirPlay-TCP timer.
+func (c *Controller) armFirstTCPWatchdog(generation uint64) {
+	c.mu.Lock()
+	if c.firstTCPTimer != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.firstTCPTimer = time.AfterFunc(FirstTCPTimeout, func() {
+		c.mu.Lock()
+		c.firstTCPTimer = nil
+		c.mu.Unlock()
+		c.recover(generation, "No AirPlay TCP after CarPlay StartSession")
+	})
+	c.mu.Unlock()
+}
+
+// recover tears the stack down and restarts while the budget allows.
+func (c *Controller) recover(generation uint64, reason string) {
+	c.mu.Lock()
+	if c.closed || c.generation != generation {
+		c.mu.Unlock()
+		return
+	}
+	if c.recoveryBudget <= 0 {
+		c.mu.Unlock()
+		c.fail(generation, reason, false)
+		return
+	}
+	c.recoveryBudget--
+	c.generation++
+	newGeneration := c.generation
+	c.mu.Unlock()
+	c.logger("recovering wireless: " + reason)
+	c.teardownStack()
+	go c.runWireless(newGeneration)
+}
+
+// fail reports a terminal failure or schedules one retry.
+func (c *Controller) fail(generation uint64, message string, retryable bool) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if retryable && c.recoveryBudget > 0 {
+		c.recoveryBudget--
+		newGeneration := c.generation + 1
+		c.generation = newGeneration
+		c.mu.Unlock()
+		c.teardownStack()
+		time.AfterFunc(2*time.Second, func() { c.runWireless(newGeneration) })
+		return
+	}
+	c.mu.Unlock()
+	c.teardownStack()
+	c.setStatus(PhaseFailed, message)
+}
+
+// teardownStack closes the AirPlay listener and both iAP2 sessions.
+func (c *Controller) teardownStack() {
+	c.mu.Lock()
+	listener := c.airplayLn
+	bt := c.btSession
+	tunnel := c.tunnelSession
+	c.airplayLn = nil
+	c.btSession = nil
+	c.tunnelSession = nil
+	c.tunnelReady = false
+	c.handoffRequested = false
+	c.activeReported = false
+	c.fallbackReported = false
+	c.mu.Unlock()
+	c.touchQueue.Reset()
+	if listener != nil {
+		listener.Close()
+	}
+	if bt != nil {
+		bt.Close()
+	}
+	if tunnel != nil {
+		tunnel.Close()
+	}
+	c.closeBluetooth()
+}
+
+// SendTouch enqueues browser contacts into the dispatch queue.
+func (c *Controller) SendTouch(contacts []airplay.Contact) bool {
+	c.mu.Lock()
+	session := c.activeSession
+	c.mu.Unlock()
+	if session == nil {
+		return false
+	}
+	c.touchQueue.Enqueue(contacts)
+	return true
+}
+
+// RunTouchLoop drains the touch queue into the active session.
+func (c *Controller) RunTouchLoop() {
+	for {
+		contacts := c.touchQueue.Drain()
+		if contacts == nil {
+			return
+		}
+		c.mu.Lock()
+		session := c.activeSession
+		c.mu.Unlock()
+		if session == nil {
+			continue
+		}
+		session.SendTouch(contacts)
+	}
+}
+
+// RequestKeyframe asks the active AirPlay session for an IDR frame.
+func (c *Controller) RequestKeyframe() {
+	c.mu.Lock()
+	session := c.activeSession
+	c.mu.Unlock()
+	if session == nil {
+		return
+	}
+	_ = session.RequestKeyFrame()
+}
+
+// SetNightMode forwards the day/night preference.
+func (c *Controller) SetNightMode(night bool) bool {
+	c.mu.Lock()
+	session := c.activeSession
+	c.mu.Unlock()
+	if session == nil {
+		return false
+	}
+	return session.SetNightMode(night) == nil
+}
+
+// SendMediaKey presses a media HID key.
+func (c *Controller) SendMediaKey(index byte) bool {
+	c.mu.Lock()
+	session := c.activeSession
+	c.mu.Unlock()
+	if session == nil {
+		return false
+	}
+	return session.SendMedia(index)
+}
+
+// Close terminates the controller.
+func (c *Controller) Close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	c.generation++
+	c.mu.Unlock()
+	close(c.stopCh)
+	c.teardownStack()
+	c.touchQueue.Close()
+}

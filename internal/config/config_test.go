@@ -1,0 +1,68 @@
+package config
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+func TestDisplaySizeMemory(t *testing.T) {
+	if IsUsableDisplaySize(1600, 900) != true {
+		t.Fatal("valid size rejected")
+	}
+	for _, c := range [][2]int{{0, 0}, {1601, 901}, {100, 900}, {1600, 40}, {8194, 900}, {16384, 8192}} {
+		if IsUsableDisplaySize(c[0], c[1]) {
+			t.Fatalf("size %v must be rejected", c)
+		}
+	}
+}
+
+func TestConfigRoundTripAndNormalize(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default()
+	cfg.DisplayLastWidth, cfg.DisplayLastHeight = 1600, 900
+	cfg.MediaBufferMillis = 12345 // invalid → 300
+	cfg.DisplayScaleTenths = 42   // invalid → 10
+	cfg.UIScalePercent = 63       // invalid → 100
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded := Load(dir)
+	if loaded.DisplayLastWidth != 1600 || loaded.DisplayLastHeight != 900 {
+		t.Fatalf("display memory lost: %v", loaded)
+	}
+	if loaded.MediaBufferMillis != 300 || loaded.DisplayScaleTenths != 10 || loaded.UIScalePercent != 100 {
+		t.Fatalf("normalize failed: %+v", loaded)
+	}
+	// Unusable remembered size is dropped on load.
+	cfg2 := Default()
+	cfg2.DisplayLastWidth, cfg2.DisplayLastHeight = 1601, 901
+	_ = cfg2.Save(filepath.Join(dir, "2"))
+	loaded2 := Load(filepath.Join(dir, "2"))
+	if loaded2.DisplayLastWidth != 0 || loaded2.DisplayLastHeight != 0 {
+		t.Fatalf("unusable size persisted: %v", loaded2)
+	}
+}
+
+func TestSanitizers(t *testing.T) {
+	if SanitizeDisplayScale(2) != 3 || SanitizeDisplayScale(11) != 10 {
+		t.Fatal("scale clamp")
+	}
+	if SanitizeUIScale(80) != 100 || SanitizeUIScale(115) != 115 {
+		t.Fatal("ui scale presets")
+	}
+	if SanitizeMediaBuffer(400) != 300 || SanitizeMediaBuffer(500) != 500 {
+		t.Fatal("media buffer presets")
+	}
+}
+
+func TestOfflinePolicy(t *testing.T) {
+	cfg := Default()
+	cfg.BrowserOfflinePolicy = OfflineFiveMinutes
+	if cfg.OfflinePolicyMillis() != 300000 {
+		t.Fatal("5min policy")
+	}
+	cfg.BrowserOfflinePolicy = "bogus"
+	if cfg.OfflinePolicyMillis() != 0 {
+		t.Fatal("unknown policy must fall back to keep")
+	}
+}

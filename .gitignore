@@ -1,0 +1,11 @@
+# Build output
+/wheelplay-go
+*.test
+*.out
+
+# Runtime state (certificates, MFi assets, settings)
+/data/
+*.pk8
+*.p7b
+*.key
+offline-mfi/
