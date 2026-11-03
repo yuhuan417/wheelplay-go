@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
+	"github.com/go-acme/lego/v4/challenge/dns01"
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/providers/dns/duckdns"
 	"github.com/go-acme/lego/v4/registration"
@@ -69,7 +70,12 @@ func issueCertificate(ctx context.Context, directory, email, domainName, token s
 	if err != nil {
 		return nil, nil, fmt.Errorf("DuckDNS provider 初始化失败: %w", err)
 	}
-	if err := client.Challenge.SetDNS01Provider(provider); err != nil {
+	// Propagation checks must not depend on the board's own resolver (in AP
+	// mode the upstream DNS arrives over the Bluetooth tether): use public
+	// recursive nameservers routed via the BNEP default route.
+	if err := client.Challenge.SetDNS01Provider(provider,
+		dns01.AddRecursiveNameservers([]string{"1.1.1.1:53", "8.8.8.8:53"}),
+	); err != nil {
 		return nil, nil, fmt.Errorf("DNS-01 provider 安装失败: %w", err)
 	}
 

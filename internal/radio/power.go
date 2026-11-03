@@ -257,6 +257,15 @@ func (p *Power) WakeFromStandby() {
 	p.startHotspot()
 }
 
+// EnsureHotspot starts the AP when no hostapd process is running (boot path).
+func (p *Power) EnsureHotspot() {
+	out := commandOutput("sh", "-c", "pgrep hostapd 2>/dev/null")
+	if strings.TrimSpace(out) != "" {
+		return
+	}
+	p.startHotspot()
+}
+
 func (p *Power) startHotspot() {
 	command := p.HotspotStart
 	if command == "" {

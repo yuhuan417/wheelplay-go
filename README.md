@@ -28,6 +28,51 @@ Android APK 的 Go 移植版，位于独立目录 `~/wheelplay-go`，协议实�
 未移植（Android 专属）：MediaSession 系统通知、前台服务与 WakeLock、
 `app_process`/Binder 电台控制（Linux 上以 rfkill/hostapd/nmcli 等价实现）。
 
+## 接入方案（单射频板子）
+
+目标板子**不支持 STA+AP 并存**，只能纯 AP 或纯 STA。选定方案：
+
+```
+                     ┌──────────── 开发板 wheelplay-go（root）────────────┐
+   iPhone ──Wi-Fi──▶ │  Wi-Fi：纯 AP（hostapd，永不切换）                  │
+   Tesla  ──Wi-Fi──▶ │   · AP 子网 192.168.50.0/24（dnsmasq DHCP/DNS）     │
+            │        │   · compat：lo 上加 100.96.0.1/32 + DNAT 80/443     │
+            │蓝牙     │  蓝牙：一鱼两吃（同一 hci）                          │
+            └───────▶│   · iAP2 RFCOMM（CarPlay 控制链路）                 │
+                     │   · BNEP/PAN（iPhone 热点出网 → 证书续签）           │
+                     └────────────────────────────────────────────────────┘
+```
+
+- **Wi-Fi 永远是 AP**：iPhone 与 Tesla 都是客户端。0x5703/0x4301 把
+  hostapd.conf 里的 SSID/密码/信道下发给 iPhone；Tesla 经兼容路由访问
+  `100.96.0.1`，DuckDNS A 记录也指向它（与 APK 行为一致），dnsmasq 里
+  `address=/<域名>/100.96.0.1` 让车机本地秒解析。
+- **蓝牙同时承载两条链路**：iAP2 RFCOMM 是 CarPlay 的控制通道（本来就要连）；
+  BNEP（Bluetooth PAN/NAP）在需要续签时连 iPhone 热点拿默认路由。两者在同一
+  hci 上共存，续签流量只有 ~100 KB，对射频共存无压力，**Wi-Fi 射频完全不动**。
+- **续签调度**（`internal/topology`）：默认每 12 h（可配 `renewalWindowHours`）
+  连接 BT PAN → DHCP → 确认出网 → `domain.CheckOnce()`（DuckDNS A 记录 +
+  ACME DNS-01）→ 断开。默认只在 CarPlay 空闲时执行（`renewOnlyIdle`）；
+  ACME 的传播检查用公共递归 DNS（1.1.1.1/8.8.8.8），不依赖板子本地 resolver。
+
+前置条件：iPhone 与板子在系统蓝牙里**先配对**，且 iPhone 的"个人热点"开启
+（蓝牙 tether 属于热点能力）；板子上 `bluez` 需带 network 插件（发行版默认有）。
+联调路径：`bluetoothctl pair/connect <iPhone MAC>` 后运行
+
+```bash
+sudo ./wheelplay-go --bt-tether-mac AA:BB:CC:DD:EE:FF ...
+```
+
+部署样例见 `deploy/`（hostapd.conf、dnsmasq.conf、systemd 单元）。
+
+### 备选拓扑（按环境取舍）
+
+| 方案 | 适用 | 代价 |
+|---|---|---|
+| 有线/USB/4G 上行（板子有网口时首选） | 板子常驻固定车位 | 零射频切换，续签随时可跑 |
+| 定时切 STA 窗口 | 无蓝牙 tether 可用时 | 窗口期间 AP 掉线几分钟 |
+| 纯 STA 加入外部路由器 | 车位有可用的既有 AP | iPhone/Tesla 都要跟着换网，probe 应答不适用 |
+
 ## 构建与运行
 
 ```bash

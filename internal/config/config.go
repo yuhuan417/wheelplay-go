@@ -87,6 +87,13 @@ type Config struct {
 
 	// DuckDNS own domain.
 	OwnDomain OwnDomainSettings `json:"ownDomain"`
+
+	// Topology: pure-AP Wi-Fi with Bluetooth-tethered renewal.
+	BtTetherEnabled    bool   `json:"btTetherEnabled"`
+	BtTetherDeviceMAC  string `json:"btTetherDeviceMac"`
+	RenewalWindowHours int    `json:"renewalWindowHours"` // default 12
+	RenewOnlyIdle      bool   `json:"renewOnlyIdle"`
+	HostapdConf        string `json:"hostapdConf"` // default /etc/hostapd/hostapd.conf
 }
 
 // OwnDomainSettings mirrors OwnDomainSettings.kt.
@@ -246,6 +253,12 @@ func (c *Config) normalize() {
 	}
 	if c.Pairings == nil {
 		c.Pairings = make(map[string]string)
+	}
+	if c.RenewalWindowHours <= 0 {
+		c.RenewalWindowHours = 12
+	}
+	if c.HostapdConf == "" {
+		c.HostapdConf = "/etc/hostapd/hostapd.conf"
 	}
 	if c.SafeAreas == nil {
 		c.SafeAreas = make(map[string]string)

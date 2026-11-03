@@ -24,6 +24,7 @@ import (
 	"wheelplay-go/internal/domain"
 	"wheelplay-go/internal/radio"
 	"wheelplay-go/internal/rootnet"
+	"wheelplay-go/internal/topology"
 	"wheelplay-go/internal/web"
 )
 
@@ -35,6 +36,7 @@ func main() {
 		airplayPort  = flag.Int("airplay-port", 7000, "AirPlay RTSP port")
 		hotspotStart = flag.String("hotspot-start", "", "command that starts the system hotspot (phase-2 wake)")
 		btAddress    = flag.String("bt-address", "", "paired iPhone Bluetooth address")
+		btTetherMac  = flag.String("bt-tether-mac", "", "iPhone MAC for Bluetooth PAN tether (certificate renewal)")
 		deviceName   = flag.String("name", "WheelPlay", "AirPlay device name")
 	)
 	_ = flag.Bool("listen-all", true, "bind the AirPlay listener on all interfaces")
@@ -56,6 +58,10 @@ func main() {
 	}
 	if cfg.HTTPPort == cfg.HTTPSPort {
 		log.Fatal("http-port and https-port must differ")
+	}
+	if *btTetherMac != "" {
+		cfg.BtTetherEnabled = true
+		cfg.BtTetherDeviceMAC = *btTetherMac
 	}
 
 	// ---- Identity & pairings ------------------------------------------
@@ -177,6 +183,7 @@ func main() {
 	go compat.Run()
 
 	// ---- DuckDNS / ACME -------------------------------------------------
+	var renewScheduler *topology.RenewScheduler
 	domainCfg := domain.OwnDomainConfig{
 		Enabled: cfg.OwnDomain.Enabled, Subdomain: cfg.OwnDomain.Subdomain,
 		Token: cfg.OwnDomain.Token, Email: cfg.OwnDomain.Email,
@@ -193,13 +200,19 @@ func main() {
 		logger("acme: certificate issued; restart the HTTPS listener to install")
 		return nil
 	}
-	if domainCfg.Enabled {
-		go manager.Run()
-	}
-
 	// ---- Radio power ----------------------------------------------------
 	power := radio.NewPower(rootnet.NewShellRunner(), uplink, logf)
 	power.HotspotStart = *hotspotStart
+
+	if domainCfg.Enabled {
+		if cfg.BtTetherEnabled {
+			// The topology scheduler drives CheckOnce over the BT tether;
+			// the standalone loop would only fail without a network.
+			renewScheduler = setupTopology(&cfg, power, manager, ctrl, webSession, func(f string, a ...any) { logf(fmt.Sprintf(f, a...)) })
+		} else {
+			go manager.Run()
+		}
+	}
 
 	// ---- Autostart ------------------------------------------------------
 	if cfg.AutoConnect || cfg.AutoStartOnBoot {
@@ -217,6 +230,9 @@ func main() {
 	compat.Stop()
 	bonjour.Stop()
 	manager.Stop()
+	if renewScheduler != nil {
+		renewScheduler.Stop()
+	}
 	for _, s := range servers {
 		s.Stop()
 	}

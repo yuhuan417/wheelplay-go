@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -274,6 +275,17 @@ func (m *Manager) runOnce(force bool) {
 	m.state.LastError = ""
 	m.nextCheckAt = m.now().Add(CheckInterval)
 	m.mu.Unlock()
+}
+
+// CheckOnce runs one synchronous check pass and returns the failure, if any
+// (driven by the topology scheduler over Bluetooth tether).
+func (m *Manager) CheckOnce() error {
+	m.runOnce(true)
+	state := m.State()
+	if state.Phase == "失败" {
+		return errors.New(state.LastError)
+	}
+	return nil
 }
 
 // updateRecord refreshes the DuckDNS A record with the 6 h freshness rule.
