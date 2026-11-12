@@ -114,7 +114,7 @@ func (s *CAStore) LoadOrGenerateCA() (*rsa.PrivateKey, *x509.Certificate, error)
 }
 
 // NewLeaf issues a short-lived server certificate for the given addresses.
-func (s *CAStore) NewLeaf(caKey *rsa.PrivateKey, caCert *x509.Certificate, addresses []string, hostname string) (*TLSEndpoint, error) {
+func (s *CAStore) NewLeaf(caKey *rsa.PrivateKey, caCert *x509.Certificate, addresses []string, hostnames ...string) (*TLSEndpoint, error) {
 	leafKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, err
@@ -133,8 +133,10 @@ func (s *CAStore) NewLeaf(caKey *rsa.PrivateKey, caCert *x509.Certificate, addre
 		}
 	}
 	template.DNSNames = []string{"localhost"}
-	if hostname != "" {
-		template.DNSNames = append(template.DNSNames, hostname)
+	for _, hostname := range hostnames {
+		if hostname != "" {
+			template.DNSNames = append(template.DNSNames, hostname)
+		}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {

@@ -14,7 +14,6 @@ import (
 const (
 	magicWVC1 = 0x31435657 // video (WebCodecs)
 	magicWPA1 = 0x31415057 // audio downlink
-	magicWPM1 = 0x314d5057 // microphone uplink
 )
 
 // WVC1 config message (WebCodecsWire.kt CONFIG_HEADER_BYTES = 20):
@@ -192,30 +191,6 @@ func ParseWPA1(buf []byte) (*WPA1Packet, error) {
 		return nil, errors.New("wpa1: pcm length mismatch")
 	}
 	return p, nil
-}
-
-// WPM1 microphone uplink packet (browser-audio.js):
-//
-//	0 u32 magic | 4 u32 micId | 8 u32 sequence | 12.. int16 LE PCM
-const wpm1Header = 12
-
-// BuildWPM1 encodes a mic packet.
-func BuildWPM1(id uint32, sequence uint32, pcm []byte) []byte {
-	out := make([]byte, wpm1Header, wpm1Header+len(pcm))
-	binary.LittleEndian.PutUint32(out[0:], magicWPM1)
-	binary.LittleEndian.PutUint32(out[4:], id)
-	binary.LittleEndian.PutUint32(out[8:], sequence)
-	return append(out, pcm...)
-}
-
-// ParseWPM1 decodes a mic packet.
-func ParseWPM1(buf []byte) (id uint32, sequence uint32, pcm []byte, err error) {
-	if len(buf) < wpm1Header || binary.LittleEndian.Uint32(buf[0:]) != magicWPM1 {
-		return 0, 0, nil, errors.New("wpm1: bad packet")
-	}
-	return binary.LittleEndian.Uint32(buf[4:]),
-		binary.LittleEndian.Uint32(buf[8:]),
-		buf[wpm1Header:], nil
 }
 
 // AvcParameterSets extracts the SPS/PPS from an avcC record

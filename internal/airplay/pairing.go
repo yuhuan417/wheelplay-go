@@ -50,6 +50,7 @@ type PairSetup struct {
 	srp      *SrpServer
 	srpKey   []byte
 	setupKey []byte
+	complete bool
 }
 
 // NewPairSetup starts a new pairing session.
@@ -131,10 +132,17 @@ func (p *PairSetup) Handle(body []byte) ([]byte, error) {
 			return p.errorResponse(6)
 		}
 		p.pairings.Put(string(controllerID), append([]byte{}, controllerPub...))
-		return p.accessoryResponse()
+		response, err := p.accessoryResponse()
+		if err == nil {
+			p.complete = true
+		}
+		return response, err
 	}
 	return nil, fmt.Errorf("pair-setup: unexpected state %d", state[0])
 }
+
+// Complete reports whether the M1..M6 exchange finished successfully.
+func (p *PairSetup) Complete() bool { return p.complete }
 
 func (p *PairSetup) errorResponse(state byte) ([]byte, error) {
 	return tlv8Encode(ti(tlv8State, []byte{state}), ti(tlv8Error, []byte{tlv8ErrAuth}))
@@ -272,10 +280,9 @@ func (p *PairVerify) Handle(body []byte) ([]byte, error) {
 			return p.verifyErrorResponse()
 		}
 		controllerID := sub[tlv8Identifier]
-		controllerPub := sub[tlv8PublicKey]
 		sig := sub[tlv8Signature]
-		stored, ok := p.pairings.Get(string(controllerID))
-		if !ok || !bytes.Equal(stored, controllerPub) || len(sig) != ed25519.SignatureSize {
+		controllerPub, ok := p.pairings.Get(string(controllerID))
+		if !ok || len(sig) != ed25519.SignatureSize {
 			return p.verifyErrorResponse()
 		}
 		// The signature covers clientEphPub | controllerID | accessoryEphPub

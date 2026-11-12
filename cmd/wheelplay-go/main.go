@@ -1,11 +1,12 @@
 // Command wheelplay-go re-implements the WheelPlay Android app on a rooted
 // Linux host: a wireless CarPlay receiver that streams video/audio to the
 // car's browser over HTTP(S)/WebSocket, with root-based Tesla compatibility
-// routing, power-save standby radio control and DuckDNS certificate renewal.
+// routing, power-save standby radio control and DNSPod certificate renewal.
 package main
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -13,10 +14,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"wheelplay-go/internal/airplay"
 	"wheelplay-go/internal/config"
@@ -30,14 +35,19 @@ import (
 
 func main() {
 	var (
-		dataDir      = flag.String("data", "/var/lib/wheelplay", "state directory")
-		httpPort     = flag.Int("http-port", 0, "web HTTP port override (default from config, 8080)")
-		httpsPort    = flag.Int("https-port", 0, "web HTTPS port override (default from config, 8443)")
-		airplayPort  = flag.Int("airplay-port", 7000, "AirPlay RTSP port")
-		hotspotStart = flag.String("hotspot-start", "", "command that starts the system hotspot (phase-2 wake)")
-		btAddress    = flag.String("bt-address", "", "paired iPhone Bluetooth address")
-		btTetherMac  = flag.String("bt-tether-mac", "", "iPhone MAC for Bluetooth PAN tether (certificate renewal)")
-		deviceName   = flag.String("name", "WheelPlay", "AirPlay device name")
+		dataDir       = flag.String("data", "/var/lib/wheelplay", "state directory")
+		httpPort      = flag.Int("http-port", 0, "web HTTP port override (default from config, 8080)")
+		disableHTTP   = flag.Bool("disable-http", false, "disable the plain HTTP listener and Tesla port 80 mapping")
+		httpsPort     = flag.Int("https-port", 0, "web HTTPS port override (default from config, 8443)")
+		airplayPort   = flag.Int("airplay-port", 7000, "AirPlay RTSP port")
+		hotspotStart  = flag.String("hotspot-start", "", "command that starts the system hotspot (phase-2 wake)")
+		btAddress     = flag.String("bt-address", "", "paired iPhone Bluetooth address")
+		btChannel     = flag.Int("bt-channel", 1, "iAP2 RFCOMM service channel")
+		btTetherMac   = flag.String("bt-tether-mac", "", "iPhone MAC for Bluetooth PAN tether (certificate renewal)")
+		deviceName    = flag.String("name", "WheelPlay", "AirPlay device name")
+		powerWatch    = flag.Bool("power-watch", false, "enter power-save standby 20 s after external power is lost")
+		manageHotspot = flag.Bool("manage-hotspot", false, "start hostapd ourselves (leave false when systemd owns the AP)")
+		probeUpstream = flag.String("probe-upstream", "", "comma-separated DNS servers for forwarded probe queries (default: auto)")
 	)
 	_ = flag.Bool("listen-all", true, "bind the AirPlay listener on all interfaces")
 	_ = flag.Bool("acme-staging", false, "use the Let's Encrypt staging directory")
@@ -50,13 +60,22 @@ func main() {
 	}
 
 	cfg := config.Load(*dataDir)
+	domainCfg := domain.OwnDomainConfig{
+		Enabled: cfg.OwnDomain.Enabled, Zone: cfg.OwnDomain.Zone,
+		Record: cfg.OwnDomain.Record, SecretID: cfg.OwnDomain.SecretID,
+		SecretKey: cfg.OwnDomain.SecretKey, Email: cfg.OwnDomain.Email,
+	}
+	domainCfg.Normalize()
 	if *httpPort != 0 {
 		cfg.HTTPPort = *httpPort
 	}
 	if *httpsPort != 0 {
 		cfg.HTTPSPort = *httpsPort
 	}
-	if cfg.HTTPPort == cfg.HTTPSPort {
+	if *disableHTTP {
+		cfg.HTTPPort = 0
+	}
+	if cfg.HTTPPort != 0 && cfg.HTTPPort == cfg.HTTPSPort {
 		log.Fatal("http-port and https-port must differ")
 	}
 	if *btTetherMac != "" {
@@ -92,11 +111,17 @@ func main() {
 	displayW, displayH := chooseDisplaySize(&cfg)
 
 	airCfg := airplay.DefaultConfig(identity.DeviceID())
+	if address := hostBluetoothAddress(); address != "" {
+		airCfg.BtMac = address
+		logger("bluetooth adapter address: %s", address)
+	} else {
+		airCfg.BtMac = identity.BluetoothMac()
+		logger("bluetooth adapter address unavailable; using accessory identity fallback")
+	}
 	airCfg.Port = *airplayPort
 	airCfg.DeviceName = *deviceName
 	airCfg.Model = *deviceName
 	airCfg.Hevc = cfg.HEVCEnabled
-	airCfg.Microphone = cfg.MicrophoneSource == config.MicBrowser
 	airCfg.AudioEnabled = !cfg.AudioDisabled
 	airCfg.Main.WidthPixels = displayW
 	airCfg.Main.HeightPixels = displayH
@@ -111,11 +136,43 @@ func main() {
 
 	// ---- Web session ----------------------------------------------------
 	webSession := web.NewSession(nil, displayW, displayH)
+	webSession.Audio().Configure(true)
 	sink := controller.NewSink(webSession)
 
 	uplink := radio.NewUplink()
-	hotspot := &linuxHotspot{}
-	opener := &rfcommOpener{}
+	hotspot := &linuxHotspot{confPath: cfg.HostapdConf}
+	if *btChannel < 1 || *btChannel > 30 {
+		log.Fatal("bt-channel must be between 1 and 30")
+	}
+	opener := &rfcommOpener{channel: uint8(*btChannel)}
+
+	// ---- Radio power (hotspot first, matching the reference bring-up) ---
+	power := radio.NewPower(rootnet.NewShellRunner(), uplink, logf)
+	power.HotspotStart = *hotspotStart
+
+	if *manageHotspot {
+		// Apple's vendor element only reaches the beacon when hostapd builds
+		// the interface, so write it before the AP is started; a running AP
+		// is never restarted for it.
+		if _, err := os.Stat(cfg.HostapdConf); err == nil {
+			if changed, err := topology.EnsureAppleVendorElement(cfg.HostapdConf); err != nil {
+				logger("hostapd vendor element: %s", err.Error())
+			} else if changed {
+				logger("hostapd: Apple vendor element written (takes effect when the AP is next built)")
+			}
+		}
+		power.EnsureHotspot()
+	} else if id, err := topology.ReadHostapdIdentity(cfg.HostapdConf); err == nil && !id.HasAppleVendorElement() {
+		logger("hostapd: %s 缺少 Apple 厂商元素；iPhone 可能拒绝自动加入，请加入 vendor_elements=%s",
+			cfg.HostapdConf, topology.AppleVendorElement)
+	}
+
+	var powerStop chan struct{}
+	if *powerWatch {
+		powerStop = make(chan struct{})
+		go radio.NewPowerWatch(power, logf).Run(powerStop)
+		logger("power-watch enabled: standby 20 s after external power is lost, wake when it returns")
+	}
 
 	statuses := make(chan controller.Status, 32)
 	go func() {
@@ -124,32 +181,69 @@ func main() {
 		}
 	}()
 
-	ctrl := controller.NewController(&airCfg, identity, pairings, mfi, uplink, opener, hotspot,
-		webSession, sink, airCfg.Microphone, func(s controller.Status) {
+	// This Linux deployment keeps Wi-Fi in AP mode and uses Bluetooth PAN for
+	// uplink, so there is no Wi-Fi STA association to wait for before iAP2.
+	ctrl := controller.NewController(&airCfg, identity, pairings, mfi, nil, opener, hotspot,
+		webSession, sink, func(s controller.Status) {
 			select {
 			case statuses <- s:
 			default:
 			}
 		}, logf)
 	ctrl.BluetoothAddress = *btAddress
+	// Remember the size the car actually negotiated so the next start does
+	// not fall back to 1280x720.
+	ctrl.DisplaySizeSink = func(width, height int) {
+		if !config.IsUsableDisplaySize(width, height) {
+			return
+		}
+		if cfg.DisplayLastWidth == width && cfg.DisplayLastHeight == height {
+			return
+		}
+		cfg.DisplayLastWidth, cfg.DisplayLastHeight = width, height
+		if err := cfg.Save(*dataDir); err != nil {
+			logger("display size: %s", err.Error())
+		}
+	}
 	webSession.SetHooks(&appHooks{ctrl: ctrl, cfg: &cfg, dataDir: *dataDir, session: webSession})
 	go ctrl.RunTouchLoop()
 
 	// ---- Web servers ----------------------------------------------------
 	var servers []*web.Server
-	httpLn, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.HTTPPort))
-	if err != nil {
-		log.Fatalf("http listen: %v", err)
+	if cfg.HTTPPort != 0 {
+		httpLn, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.HTTPPort))
+		if err != nil {
+			log.Fatalf("http listen: %v", err)
+		}
+		httpServer := web.NewServer(webSession, false)
+		go func() { _ = http.Serve(httpLn, httpServer.Handler()) }()
+		servers = append(servers, httpServer)
 	}
-	httpServer := web.NewServer(webSession, false)
-	go func() { _ = http.Serve(httpLn, httpServer.Handler()) }()
-	servers = append(servers, httpServer)
 
 	var tlsEndpoint *web.TLSEndpoint
+	var tlsListening bool
+	var servingCertificate atomic.Pointer[tls.Certificate]
 	if cfg.HTTPSEnabled {
 		tlsEndpoint = buildTLSEndpoint(&cfg, *dataDir, hotspot)
 		if tlsEndpoint != nil {
-			httpsLn, err := tls.Listen("tcp", fmt.Sprintf(":%d", cfg.HTTPSPort), &tls.Config{Certificates: []tls.Certificate{tlsEndpoint.Certificate}})
+			initialCert := tlsEndpoint.Certificate
+			if domainCfg.Enabled {
+				if managed, err := loadManagedDomainCertificate(*dataDir+"/own-domain", domainCfg.Domain()); err == nil {
+					initialCert = *managed
+				} else {
+					logger("acme: no usable saved domain certificate: %s", err.Error())
+				}
+			}
+			servingCertificate.Store(&initialCert)
+			httpsLn, err := tls.Listen("tcp", fmt.Sprintf(":%d", cfg.HTTPSPort), &tls.Config{
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+					cert := servingCertificate.Load()
+					if cert == nil {
+						return nil, fmt.Errorf("HTTPS certificate is not ready")
+					}
+					return cert, nil
+				},
+			})
 			if err != nil {
 				webSession.SetTLSError("HTTPS 启动失败：" + err.Error())
 				logger("https listen failed: %s", err.Error())
@@ -157,58 +251,59 @@ func main() {
 				httpsServer := web.NewServer(webSession, true)
 				go func() { _ = http.Serve(httpsLn, httpsServer.Handler()) }()
 				servers = append(servers, httpsServer)
+				tlsListening = true
 			}
 		}
 	}
-	webSession.SetPorts(cfg.HTTPPort, cfg.HTTPSPort, tlsEndpoint != nil && len(servers) > 1)
+	webSession.SetPorts(cfg.HTTPPort, cfg.HTTPSPort, tlsListening)
 	webSession.SetTLSEndpoint(tlsEndpoint)
 
 	// ---- mDNS publication ----------------------------------------------
-	bonjour := airplay.NewBonjour(&airCfg, identity, hotspotInterface())
+	bonjour := airplay.NewBonjour(&airCfg, identity, hotspotInterface(cfg.HostapdConf))
 	if err := bonjour.Start(); err != nil {
 		logger("bonjour: %s", err.Error())
 	}
 
 	// ---- Tesla compatibility routing -----------------------------------
 	var probeRequests int64
-	compat := rootnet.NewCompatibility(*dataDir, rootnet.NewShellRunner())
+	compat := rootnet.NewCompatibility(rootnet.NewShellRunner())
+	compat.SetAccessDomain(domainCfg.Domain())
 	compat.SetProbeCounter(&probeRequests)
-	compat.SetWebListeners(cfg.HTTPPort, cfg.HTTPSPort, tlsEndpoint != nil && len(servers) > 1)
-	cfgTesla := rootnet.Config{
-		Enabled: cfg.TeslaEnabled, Address: cfg.TeslaAddress,
-		HTTPMappingPort: cfg.TeslaHTTPMappingPort, HTTPSMappingPort: cfg.TeslaHTTPSMappingPort,
-		ProbeResponder: cfg.TeslaProbeResponder,
+	// Connectivity checks resolve upstream only while an uplink is usable;
+	// otherwise the local alias keeps the car from falling back to LTE.
+	uplinkMonitor := rootnet.NewUplinkMonitor(logf)
+	compat.SetUplinkOnline(uplinkMonitor.Online)
+	uplinkStop := make(chan struct{})
+	go uplinkMonitor.Run(uplinkStop)
+	if *probeUpstream != "" {
+		compat.SetProbeUpstream(strings.Split(*probeUpstream, ","))
 	}
-	_ = compat.SaveConfig(cfgTesla)
+	compat.SetWebListeners(cfg.HTTPPort, cfg.HTTPSPort, tlsListening)
+	for _, s := range servers {
+		s.SetProbeCounter(&probeRequests)
+	}
 	go compat.Run()
 
-	// ---- DuckDNS / ACME -------------------------------------------------
+	// ---- DNSPod / ACME -------------------------------------------------
 	var renewScheduler *topology.RenewScheduler
-	domainCfg := domain.OwnDomainConfig{
-		Enabled: cfg.OwnDomain.Enabled, Subdomain: cfg.OwnDomain.Subdomain,
-		Token: cfg.OwnDomain.Token, Email: cfg.OwnDomain.Email,
-	}
 	domainDir := *dataDir + "/own-domain"
 	manager := domain.NewManager(domainDir, domainCfg)
-	manager.SharedAddress = func() string { return cfg.TeslaAddress }
+	manager.SharedAddress = func() string { return rootnet.AccessAddress }
 	manager.InstallHook = func(chainPEM, keyPEM []byte) error {
 		cert, err := tls.X509KeyPair(chainPEM, keyPEM)
 		if err != nil {
 			return err
 		}
-		_ = cert
-		logger("acme: certificate issued; restart the HTTPS listener to install")
+		servingCertificate.Store(&cert)
+		logger("acme: certificate issued and installed into the HTTPS listener")
 		return nil
 	}
-	// ---- Radio power ----------------------------------------------------
-	power := radio.NewPower(rootnet.NewShellRunner(), uplink, logf)
-	power.HotspotStart = *hotspotStart
 
 	if domainCfg.Enabled {
 		if cfg.BtTetherEnabled {
 			// The topology scheduler drives CheckOnce over the BT tether;
 			// the standalone loop would only fail without a network.
-			renewScheduler = setupTopology(&cfg, power, manager, ctrl, webSession, func(f string, a ...any) { logf(fmt.Sprintf(f, a...)) })
+			renewScheduler = setupTopology(&cfg, manager, ctrl, webSession, func(f string, a ...any) { logf(fmt.Sprintf(f, a...)) })
 		} else {
 			go manager.Run()
 		}
@@ -219,14 +314,17 @@ func main() {
 		ctrl.Start()
 	}
 
-	logger("wheelplay-go running: http://:%d  https://:%d  airplay:%d", cfg.HTTPPort, cfg.HTTPSPort, airCfg.Port)
+	logger("wheelplay-go running: http=%d https=%d airplay=%d", cfg.HTTPPort, cfg.HTTPSPort, airCfg.Port)
 
 	// ---- Shutdown -------------------------------------------------------
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 	logger("shutting down")
-	_ = compat.SaveConfig(compat.Config())
+	close(uplinkStop)
+	if powerStop != nil {
+		close(powerStop)
+	}
 	compat.Stop()
 	bonjour.Stop()
 	manager.Stop()
@@ -250,7 +348,9 @@ type appHooks struct {
 
 // RequestPhoneConnection starts the CarPlay bring-up.
 func (h *appHooks) RequestPhoneConnection() string {
-	h.ctrl.Start()
+	if !h.ctrl.Start() {
+		return "连接流程已在运行，请等待当前连接完成"
+	}
 	return "iPhone 会话已启动，请等待连接完成"
 }
 
@@ -259,15 +359,13 @@ func (h *appHooks) SendTouch(contacts []airplay.Contact) bool {
 	return h.ctrl.SendTouch(contacts)
 }
 
-// ApplyViewport records the browser viewport (adaptive resolution).
+// ApplyViewport adopts the browser viewport for the next AirPlay handshake
+// (adaptive resolution; WebSession.ReportViewport already stored it).
 func (h *appHooks) ApplyViewport(width, height int) {
-	if !config.IsUsableDisplaySize(width, height) {
+	if !h.cfg.AdaptiveBrowserSize || !config.IsUsableDisplaySize(width, height) {
 		return
 	}
-	if w, hh, ok := h.session.CurrentViewport(); ok && w == width && hh == height {
-		return
-	}
-	_ = h.session.ReportViewport(width, height)
+	h.ctrl.SetPendingDisplaySize(width, height)
 }
 
 // BrowserOfflineTimeout applies the offline policy.
@@ -341,12 +439,49 @@ func buildTLSEndpoint(cfg *config.Config, dataDir string, hotspot *linuxHotspot)
 		return nil
 	}
 	addresses := localAddresses()
-	addresses = append(addresses, cfg.TeslaAddress)
-	endpoint, err := store.NewLeaf(caKey, caCert, addresses, cfg.WebHostname)
+	addresses = append(addresses, rootnet.SharedAddress)
+	hostnames := []string{cfg.WebHostname}
+	accessDomainConfig := domain.OwnDomainConfig{Zone: cfg.OwnDomain.Zone, Record: cfg.OwnDomain.Record}
+	accessDomain := accessDomainConfig.Domain()
+	if accessDomain != "" && accessDomain != cfg.WebHostname {
+		hostnames = append(hostnames, accessDomain)
+	}
+	endpoint, err := store.NewLeaf(caKey, caCert, addresses, hostnames...)
 	if err != nil {
 		return nil
 	}
 	return endpoint
+}
+
+func loadManagedDomainCertificate(dir, hostname string) (*tls.Certificate, error) {
+	chain, err := os.ReadFile(dir + "/chain.pem")
+	if err != nil {
+		return nil, err
+	}
+	key, err := os.ReadFile(dir + "/key.pem")
+	if err != nil {
+		return nil, err
+	}
+	cert, err := tls.X509KeyPair(chain, key)
+	if err != nil {
+		return nil, err
+	}
+	if len(cert.Certificate) == 0 {
+		return nil, fmt.Errorf("empty certificate chain")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return nil, fmt.Errorf("saved domain certificate is not currently valid")
+	}
+	if err := leaf.VerifyHostname(hostname); err != nil {
+		return nil, err
+	}
+	cert.Leaf = leaf
+	return &cert, nil
 }
 
 func localAddresses() []string {
@@ -366,29 +501,79 @@ func localAddresses() []string {
 }
 
 // linuxHotspot reports the hotspot-facing interface.
-type linuxHotspot struct{}
+type linuxHotspot struct {
+	confPath string
+}
 
-// Current finds the best AP-like interface with an IPv4 address.
+// Current reads the hotspot identity from hostapd.conf (the authoritative
+// source for the SSID/passphrase/channel handed to the iPhone) and finds the
+// AP interface's address and BSSID. Without a readable configuration it falls
+// back to scanning AP-like interfaces.
 func (l *linuxHotspot) Current() (controller.HotspotInfo, error) {
+	if l.confPath != "" {
+		if id, err := topology.ReadHostapdIdentity(l.confPath); err == nil {
+			iface := id.Interface
+			if iface == "" {
+				iface = fallbackAPInterfaceName()
+			}
+			if address := interfaceIPv4(iface); address != "" {
+				return controller.HotspotInfo{
+					SSID:         id.SSID,
+					Passphrase:   id.Passphrase,
+					Channel:      byte(id.Channel),
+					SecurityType: id.SecurityType,
+					HostAddress:  net.ParseIP(address),
+					BSSID:        topology.InterfaceBSSID(iface),
+				}, nil
+			}
+		}
+	}
 	for _, info := range rootnet.ListInterfaces() {
 		name := strings.ToLower(info.Name)
-		if strings.HasPrefix(name, "ap") || strings.Contains(name, "softap") ||
-			(strings.HasPrefix(name, "wlan") && info.Address != "") {
-			security := byte(2) // WPA2 assumed for system hotspots
+		if strings.HasPrefix(name, "ap") || strings.HasPrefix(name, "uap") ||
+			strings.Contains(name, "softap") || (strings.HasPrefix(name, "wlan") && info.Address != "") {
 			return controller.HotspotInfo{
 				SSID:         "WheelPlay-AP",
 				Passphrase:   "",
 				Channel:      0, // auto
-				SecurityType: security,
+				SecurityType: 2,
 				HostAddress:  net.ParseIP(info.Address),
+				BSSID:        topology.InterfaceBSSID(info.Name),
 			}, nil
 		}
 	}
 	return controller.HotspotInfo{}, fmt.Errorf("Wireless hotspot did not provide a usable host address")
 }
 
-// hotspotInterface picks the multicast interface for mDNS.
-func hotspotInterface() *net.Interface {
+// interfaceIPv4 returns the interface's IPv4 address, if any.
+func interfaceIPv4(name string) string {
+	for _, info := range rootnet.ListInterfaces() {
+		if info.Name == name && info.Address != "" {
+			return info.Address
+		}
+	}
+	return ""
+}
+
+// fallbackAPInterfaceName picks the first AP-like interface name.
+func fallbackAPInterfaceName() string {
+	for _, info := range rootnet.ListInterfaces() {
+		name := strings.ToLower(info.Name)
+		if strings.HasPrefix(name, "ap") || strings.HasPrefix(name, "uap") || strings.Contains(name, "softap") {
+			return info.Name
+		}
+	}
+	return ""
+}
+
+// hotspotInterface picks the multicast interface for mDNS: the interface named
+// in hostapd.conf first, then any AP-like interface.
+func hotspotInterface(confPath string) *net.Interface {
+	if id, err := topology.ReadHostapdIdentity(confPath); err == nil && id.Interface != "" {
+		if iface, err := net.InterfaceByName(id.Interface); err == nil {
+			return iface
+		}
+	}
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
@@ -396,21 +581,57 @@ func hotspotInterface() *net.Interface {
 	for _, iface := range ifaces {
 		name := strings.ToLower(iface.Name)
 		if iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0 &&
-			(strings.HasPrefix(name, "ap") || strings.Contains(name, "softap")) {
+			(strings.HasPrefix(name, "ap") || strings.HasPrefix(name, "uap") || strings.Contains(name, "softap")) {
 			return &iface
 		}
 	}
 	return nil
 }
 
-// rfcommOpener opens the Bluetooth transport: either a pre-configured
-// /dev/rfcommN (see README) or a TCP test address.
-type rfcommOpener struct{}
+func hostBluetoothAddress() string {
+	if data, err := os.ReadFile("/sys/class/bluetooth/hci0/address"); err == nil {
+		if address := normalizeBluetoothAddress(string(data)); address != "" {
+			return address
+		}
+	}
+	output, err := exec.Command("bluetoothctl", "show").Output()
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(output))
+	for i, field := range fields {
+		if field == "Controller" && i+1 < len(fields) {
+			return normalizeBluetoothAddress(fields[i+1])
+		}
+	}
+	return ""
+}
+
+func normalizeBluetoothAddress(value string) string {
+	address := strings.TrimSpace(value)
+	parsed, err := net.ParseMAC(address)
+	if err != nil || len(parsed) != 6 {
+		return ""
+	}
+	return strings.ToUpper(parsed.String())
+}
+
+// rfcommOpener opens the Bluetooth transport: a pre-bound /dev/rfcommN (see
+// README), a MAC address whose device is /dev/rfcomm0, or a TCP test address.
+type rfcommOpener struct{ channel uint8 }
 
 // Open connects over the configured transport.
 func (r *rfcommOpener) Open(address string, timeout time.Duration) (iap2Stream, error) {
 	if address == "" {
 		return nil, fmt.Errorf("Bluetooth address not configured")
+	}
+	// A MAC address selects the bound device; it is never a TCP endpoint.
+	if mac, err := net.ParseMAC(address); err == nil {
+		channel := r.channel
+		if channel == 0 {
+			channel = 1
+		}
+		return openBluetoothRFCOMM(mac, channel, timeout)
 	}
 	// TCP form "host:port" for development against a simulated phone.
 	if strings.Contains(address, ":") {
@@ -420,11 +641,77 @@ func (r *rfcommOpener) Open(address string, timeout time.Duration) (iap2Stream, 
 		}
 		return tcpStream{conn}, nil
 	}
-	// /dev/rfcommN provided externally via `rfcomm connect`.
 	device := "/dev/rfcomm0"
+	if strings.HasPrefix(address, "/dev/") {
+		device = address
+	}
+	return openRFCOMM(device)
+}
+
+func openBluetoothRFCOMM(mac net.HardwareAddr, channel uint8, timeout time.Duration) (iap2Stream, error) {
+	if len(mac) != 6 || channel < 1 || channel > 30 {
+		return nil, fmt.Errorf("invalid RFCOMM peer or channel")
+	}
+	fd, err := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, unix.BTPROTO_RFCOMM)
+	if err != nil {
+		return nil, fmt.Errorf("RFCOMM socket: %w", err)
+	}
+	connected := false
+	defer func() {
+		if !connected {
+			_ = unix.Close(fd)
+		}
+	}()
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return nil, fmt.Errorf("RFCOMM nonblocking mode: %w", err)
+	}
+	var peer [6]uint8
+	for i := range peer {
+		peer[i] = mac[5-i]
+	}
+	err = unix.Connect(fd, &unix.SockaddrRFCOMM{Addr: peer, Channel: channel})
+	if err != nil && err != unix.EINPROGRESS && err != unix.EALREADY {
+		return nil, fmt.Errorf("RFCOMM connect: %w", err)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("RFCOMM connect timed out after %s", timeout)
+		}
+		ms := int(remaining / time.Millisecond)
+		if ms < 1 {
+			ms = 1
+		}
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+		_, err = unix.Poll(fds, ms)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("RFCOMM connect wait: %w", err)
+		}
+		if fds[0].Revents == 0 {
+			continue
+		}
+		socketErr, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+		if err != nil {
+			return nil, fmt.Errorf("RFCOMM connect status: %w", err)
+		}
+		if socketErr != 0 {
+			return nil, fmt.Errorf("RFCOMM connect: %w", unix.Errno(socketErr))
+		}
+		break
+	}
+	connected = true // The stream now owns the connected socket.
+	return &bluetoothSocketStream{fd: fd}, nil
+}
+
+// openRFCOMM opens the tty created by `rfcomm bind/connect`.
+func openRFCOMM(device string) (iap2Stream, error) {
 	file, err := os.OpenFile(device, os.O_RDWR, 0)
 	if err != nil {
-		return nil, fmt.Errorf("RFCOMM %s: %w (run `rfcomm connect 0 <addr> <channel>` first)", device, err)
+		return nil, fmt.Errorf("RFCOMM %s: %w (run `rfcomm bind 0 <MAC> <channel>` first)", device, err)
 	}
 	return ttyStream{file}, nil
 }

@@ -5,7 +5,9 @@ import (
 	"crypto/ed25519"
 	"crypto/sha512"
 	"encoding/binary"
+	"net"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
@@ -31,6 +33,9 @@ func TestControlCipherRoundTrip(t *testing.T) {
 	framed, err := enc.SealAll(payload)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint16(framed[:controlHeaderSize]); got != maxPayload {
+		t.Fatalf("control frame header is %d, want plaintext length %d", got, maxPayload)
 	}
 	if len(framed) <= len(payload) {
 		t.Fatalf("framed size %d suspicious", len(framed))
@@ -63,6 +68,31 @@ func TestControlCipherCorrupt(t *testing.T) {
 	framed[2] ^= 0xFF
 	if _, err := dec.Offer(framed); err == nil {
 		t.Fatal("expected auth failure")
+	}
+}
+
+func TestIapTunnelUsesPlaintextLengthInFrameHeader(t *testing.T) {
+	key := bytes.Repeat([]byte{0x41}, 32)
+	aead, err := chacha20poly1305.New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("iAP2")
+	pkg := make([]byte, iapPackageHeader+len(payload))
+	binary.BigEndian.PutUint32(pkg[:4], uint32(len(pkg)))
+	binary.BigEndian.PutUint32(pkg[iapMessageTypeOff:iapMessageTypeOff+4], iapMsgTypeComm)
+	copy(pkg[iapPackageHeader:], payload)
+	header := make([]byte, iapFrameHeaderLen)
+	binary.LittleEndian.PutUint16(header, uint16(len(pkg)))
+	sealed := aead.Seal(nil, Nonce64(0), pkg, header)
+
+	tunnel := &IapTunnel{aead: aead, readBuf: append(header, sealed...)}
+	got, err := tunnel.drainLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("decrypted tunnel payload %q, want %q", got, payload)
 	}
 }
 
@@ -136,7 +166,6 @@ func clientPairVerify(t *testing.T, conn interface{ Write([]byte) (int, error) }
 	sig := ed25519.Sign(clientPriv, signMsg.Bytes())
 	inner, err := tlv8.Encode(
 		tlv8.Item{Type: tlv8.Identifier, Value: []byte(clientID)},
-		tlv8.Item{Type: tlv8.PublicKey, Value: clientPub},
 		tlv8.Item{Type: tlv8.Signature, Value: sig},
 	)
 	if err != nil {
@@ -228,7 +257,7 @@ func TestPairVerifyRoundTrip(t *testing.T) {
 		t.Fatalf("accessory id mismatch: %s", sub[tlv8.Identifier])
 	}
 	// Client M3 (same long-term key the store knows).
-	clientIdentityPub, clientIdentityPriv := clientPub, clientPriv
+	clientIdentityPriv := clientPriv
 	var signMsg bytes.Buffer
 	signMsg.Write(clientEphPub)
 	signMsg.Write([]byte("controller-1"))
@@ -236,7 +265,6 @@ func TestPairVerifyRoundTrip(t *testing.T) {
 	sig := ed25519.Sign(clientIdentityPriv, signMsg.Bytes())
 	inner3, _ := tlv8.Encode(
 		tlv8.Item{Type: tlv8.Identifier, Value: []byte("controller-1")},
-		tlv8.Item{Type: tlv8.PublicKey, Value: clientIdentityPub},
 		tlv8.Item{Type: tlv8.Signature, Value: sig},
 	)
 	sealed3, _ := sealMessage(encKey, "PV-Msg03", inner3)
@@ -335,6 +363,38 @@ func TestDetectVideoConfig(t *testing.T) {
 	if !ok || codec != CodecH265 || !bytes.Equal(data, want2) {
 		t.Fatalf("hvcC detection failed: %v %x", codec, data)
 	}
+	unknown := []byte{0, 0, 0, 0, 1, 2, 3, 4}
+	codec, data, ok = detectVideoConfig(unknown)
+	if !ok || codec != CodecH265 || !bytes.Equal(data, unknown) {
+		t.Fatalf("Android-compatible fallback failed: %v %x", codec, data)
+	}
+}
+
+func TestScreenStreamReportsFrameDecryptError(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	closed := make(chan error, 1)
+	stream, err := NewScreenStream(server, make([]byte, chacha20poly1305.KeySize), nil, func(err error) {
+		closed <- err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go stream.Serve()
+	header := make([]byte, screenHeaderLen)
+	binary.LittleEndian.PutUint32(header, chacha20poly1305.Overhead)
+	header[4] = screenOpVideoFrame
+	if _, err := client.Write(append(header, make([]byte, chacha20poly1305.Overhead)...)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-closed:
+		if err == nil {
+			t.Fatal("screen frame decrypt failure was not reported")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("screen stream did not stop after bad frame tag")
+	}
 }
 
 func TestAudioFormatBits(t *testing.T) {
@@ -343,7 +403,7 @@ func TestAudioFormatBits(t *testing.T) {
 		t.Fatalf("aac48: %+v", f)
 	}
 	f = AudioFormatFromBits(0x40000000, 100, "telephony")
-	if !f.IsOpus || f.RtpClockRate != 48000 {
+	if !f.IsOpus || f.RtpClockRate != 48000 || f.SampleRate != 48000 || f.Channels != 1 {
 		t.Fatalf("opus48: %+v", f)
 	}
 	f = AudioFormatFromBits(0x10000000, 100, "telephony")
@@ -380,9 +440,9 @@ func TestTouchReport(t *testing.T) {
 	if y := binary.LittleEndian.Uint16(report[4:6]); y != 150 {
 		t.Fatalf("y = %d", y)
 	}
-	// Slot 1 empty and zeroed.
-	if report[6] != 0 || report[7] != 0 {
-		t.Fatalf("slot1 should be down=0: %x", report[6:8])
+	// Slot 1 retains its report ID even while released.
+	if report[6] != 1 || report[7] != 0 {
+		t.Fatalf("slot1 should be id=1/down=0: %x", report[6:8])
 	}
 	// Two contacts keep their own slots.
 	report, err = TouchReport([]Contact{
@@ -400,6 +460,19 @@ func TestTouchReport(t *testing.T) {
 	}
 	if _, err := TouchReport([]Contact{{ID: 2}}, 10, 10); err == nil {
 		t.Fatal("id 2 must be rejected")
+	}
+}
+
+func TestTouchReportRoundsPixelCoordinatesLikeAndroid(t *testing.T) {
+	report, err := TouchReport([]Contact{{ID: 0, X: 0.5, Y: 0.5, Down: true}}, 801, 601)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint16(report[2:4]); got != 401 {
+		t.Fatalf("x = %d, want rounded 401", got)
+	}
+	if got := binary.LittleEndian.Uint16(report[4:6]); got != 301 {
+		t.Fatalf("y = %d, want rounded 301", got)
 	}
 }
 
@@ -436,7 +509,7 @@ func TestDisplaySizeValidation(t *testing.T) {
 func TestInfoPlistStructure(t *testing.T) {
 	cfg := DefaultConfig("AA:BB:CC:DD:EE:FF")
 	cfg.Hevc = true
-	out, err := BuildInfoPlist(&cfg, true)
+	out, err := BuildInfoPlist(&cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +537,7 @@ func TestInfoPlistStructure(t *testing.T) {
 	}
 	// No audio features when audio is disabled.
 	cfg.AudioEnabled = false
-	out, _ = BuildInfoPlist(&cfg, false)
+	out, _ = BuildInfoPlist(&cfg)
 	v, _ = bplist.Decode(out)
 	d = v.(*bplist.Dict)
 	if d.Uint("features") != carplayFeatures&^uint64(0x10004540a00) {
@@ -472,6 +545,68 @@ func TestInfoPlistStructure(t *testing.T) {
 	}
 	if len(d.Array("audioFormats")) != 0 {
 		t.Fatal("audioFormats should be absent")
+	}
+}
+
+func TestInfoPlistAudioFormatsMatchAndroidOpusCapabilities(t *testing.T) {
+	cfg := DefaultConfig("AA:BB:CC:DD:EE:FF")
+	out, err := BuildInfoPlist(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := bplist.Decode(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOpus := map[string]bool{
+		"default": true, "alert": true, "telephony": true, "speechRecognition": true,
+	}
+	seen := map[string]bool{}
+	seenWirelessDefault := false
+	for _, raw := range v.(*bplist.Dict).Array("audioFormats") {
+		format := raw.(*bplist.Dict)
+		typ, audioType := format.Uint("type"), format.String("audioType")
+		hasOpus := format.Uint("audioOutputFormats")&0x70000000 != 0
+		if typ == 100 && wantOpus[audioType] && !hasOpus {
+			t.Fatalf("Opus missing for type=%d audioType=%s", typ, audioType)
+		}
+		if hasOpus && typ == 100 && wantOpus[audioType] {
+			seen[audioType] = true
+		}
+		if typ == 101 && audioType == "default" {
+			seenWirelessDefault = hasOpus
+		}
+		if typ == 100 && audioType == "media" && hasOpus {
+			t.Fatal("Android does not advertise Opus for type=100 media")
+		}
+		wantAAC := uint64(aacLc44k)
+		if cfg.Entertainment48k {
+			wantAAC = aacLc48k
+		}
+		if typ == 102 && audioType == "media" && format.Uint("audioOutputFormats") != wantAAC {
+			t.Fatalf("type=102 media formats = %#x, want %#x", format.Uint("audioOutputFormats"), wantAAC)
+		}
+	}
+	for audioType := range wantOpus {
+		if !seen[audioType] {
+			t.Fatalf("missing Android Opus capability for %s", audioType)
+		}
+	}
+	if !seenWirelessDefault {
+		t.Fatal("type=101 default must advertise the Android Opus formats")
+	}
+
+	for _, raw := range v.(*bplist.Dict).Array("audioFormats") {
+		format := raw.(*bplist.Dict)
+		if _, ok := format.Get("audioInputFormats"); ok {
+			t.Fatal("Tesla receiver must not advertise microphone input formats")
+		}
+	}
+}
+
+func TestHidUUIDMatchesAndroidHexEncoding(t *testing.T) {
+	if got := fmtHexUID(TouchHidUID); got != "2a2a2a2a" {
+		t.Fatalf("touch HID UUID = %q, want Android-compatible 2a2a2a2a", got)
 	}
 }
 

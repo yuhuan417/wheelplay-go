@@ -42,7 +42,6 @@ type Config struct {
 	BtMac            string // Bluetooth MAC advertised to the phone
 	SourceVersion    string // CarPlay source version, e.g. "950.7.1"
 	Hevc             bool
-	Microphone       bool
 	AudioEnabled     bool
 	Entertainment48k bool // media stream runs at 48 kHz instead of 44.1 kHz
 	Main             Display

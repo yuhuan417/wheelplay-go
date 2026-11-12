@@ -279,7 +279,10 @@ func (e *LinkEngine) sendSynLocked() {
 
 // buildFrame assembles one link frame with both checksums.
 func (e *LinkEngine) buildFrame(control byte, session byte, seq byte, ack byte, payload []byte) []byte {
-	total := 9 + len(payload) + 1
+	total := 9 + len(payload)
+	if len(payload) > 0 {
+		total++
+	}
 	frame := make([]byte, 9, total)
 	frame[0] = linkStartHigh
 	frame[1] = linkStartLow
@@ -294,11 +297,13 @@ func (e *LinkEngine) buildFrame(control byte, session byte, seq byte, ack byte, 
 	}
 	frame[8] = -sum
 	frame = append(frame, payload...)
-	var psum byte
-	for _, b := range payload {
-		psum += b
+	if len(payload) > 0 {
+		var psum byte
+		for _, b := range payload {
+			psum += b
+		}
+		frame = append(frame, -psum)
 	}
-	frame = append(frame, -psum)
 	return frame
 }
 
@@ -453,9 +458,13 @@ func (e *LinkEngine) consumeFrameLocked() (int, bool, error) {
 			return 0, false, nil
 		}
 		e.rxBuffer = e.rxBuffer[idx+len(IAP2Marker):]
-		// Peer marker seen: move on to synchronization. The initiator has
-		// already sent its SYN; the responder waits for the peer SYN.
+		// The marker exchange opens synchronization in either direction. A
+		// Bluetooth accessory waits for the peer marker before sending SYN;
+		// tunnel and wired profiles may already have sent it in Start.
 		e.state = stateNegotiating
+		if !e.cfg.InitiateNegotiation {
+			e.sendSynLocked()
+		}
 		return len(IAP2Marker), true, nil
 	}
 
@@ -483,14 +492,17 @@ func (e *LinkEngine) consumeFrameLocked() (int, bool, error) {
 		e.rxBuffer = e.rxBuffer[1:]
 		return 1, true, errors.New("iap2: bad link header checksum")
 	}
-	payload := frame[9 : total-1]
-	var psum byte
-	for _, b := range payload {
-		psum += b
-	}
-	if byte(-psum) != frame[total-1] {
-		e.rxBuffer = e.rxBuffer[1:]
-		return 1, true, errors.New("iap2: bad link payload checksum")
+	var payload []byte
+	if total > 9 {
+		payload = frame[9 : total-1]
+		var psum byte
+		for _, b := range payload {
+			psum += b
+		}
+		if byte(-psum) != frame[total-1] {
+			e.rxBuffer = e.rxBuffer[1:]
+			return 1, true, errors.New("iap2: bad link payload checksum")
+		}
 	}
 	e.rxBuffer = e.rxBuffer[total:]
 	control := frame[4]
@@ -508,34 +520,22 @@ func (e *LinkEngine) consumeFrameLocked() (int, bool, error) {
 		e.handleDataLocked(session, seq, payload)
 	}
 
-	switch {
-	case control&controlSync != 0:
+	if control&controlSync != 0 && e.state != stateNormal {
 		peer, err := decodeSynchronization(payload)
 		if err != nil {
 			return total, true, err
 		}
 		e.peerSync = peer
 		e.peerSeq = seq
-		// Reply with our own SYN carrying an ACK of the peer's sequence.
-		synFrame := e.buildFrame(controlSync, 0, e.localSeq, seq, e.localSync.encode())
-		e.txLocked(synFrame)
-		// A peer SYN whose ack covers our own SYN completes the handshake
-		// (Kotlin: handleSynchronization → ACK; peer ACK → NORMAL). The
-		// completing side answers with a plain ACK so the responder
-		// finishes too.
-		if e.state == stateNegotiating {
-			if int(peer.MaxLength) <= 10 {
-				return total, true, errors.New("iap2: peer maxLength too small")
-			}
-			e.state = stateNormal
-			e.appendEventLocked(LinkEvent{Kind: EventNegotiated})
-			e.txLocked(e.buildFrame(controlAck, 0, e.localSeq, seq, nil))
-			e.flushOutboxLocked(time.Now())
-		}
-	case control&controlExtendedAck != 0:
+		// The peer SYN only exchanges link parameters. As in PlayPort,
+		// acknowledge it and wait for an ACK of our own SYN before NORMAL.
+		e.sendAckLocked()
+	}
+	if control&controlExtendedAck != 0 {
 		// Missing-list: retransmit everything not acknowledged.
 		e.acknowledgeLocked(e.peerSeq)
-	case control&controlAck != 0 && control&controlSync == 0:
+	}
+	if control&controlAck != 0 {
 		e.acknowledgeLocked(ack)
 		if e.state != stateNormal && e.peerSync != nil {
 			// The peer's ACK of our SYN completes the handshake once we

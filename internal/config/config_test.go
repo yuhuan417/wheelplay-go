@@ -1,9 +1,41 @@
 package config
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestLegacyTeslaSettingsAreIgnoredAndRemovedOnSave(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"httpPort":9080,"teslaEnabled":false,"teslaAddress":"10.1.2.3","teslaHttpMappingPort":81,"teslaHttpsMappingPort":444,"teslaProbeResponder":false,"teslaProbeDnsRedirect":true}`
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Load(dir)
+	if cfg.HTTPPort != 9080 {
+		t.Fatal("existing web listener settings must survive migration")
+	}
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]json.RawMessage
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	for key := range saved {
+		if strings.HasPrefix(key, "tesla") {
+			t.Fatalf("obsolete mode setting still persisted: %s", key)
+		}
+	}
+}
 
 func TestDisplaySizeMemory(t *testing.T) {
 	if IsUsableDisplaySize(1600, 900) != true {

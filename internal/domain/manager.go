@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 )
@@ -24,67 +23,9 @@ type ManagerState struct {
 	LastError string `json:"lastError,omitempty"`
 }
 
-// OwnDomainConfig is the persisted configuration (OwnDomainConfig.kt).
-type OwnDomainConfig struct {
-	Enabled   bool   `json:"enabled"`
-	Subdomain string `json:"subdomain"`
-	Token     string `json:"token"`
-	Email     string `json:"email"`
-}
-
-// Domain returns the FQDN.
-func (c *OwnDomainConfig) Domain() string {
-	return strings.TrimSpace(c.Subdomain) + ".duckdns.org"
-}
-
-// Validate applies the OwnDomainConfig rules.
-func (c *OwnDomainConfig) Validate() error {
-	if !c.Enabled {
-		return nil
-	}
-	if !validSubdomain(c.Subdomain) {
-		return fmt.Errorf("子域名必须由小写字母、数字或连字符组成")
-	}
-	if len(c.Token) < 16 || len(c.Token) > 128 || !validToken(c.Token) {
-		return fmt.Errorf("DuckDNS token 格式不正确")
-	}
-	if c.Email != "" && !validEmail(c.Email) {
-		return fmt.Errorf("邮箱格式不正确")
-	}
-	return nil
-}
-
-func validSubdomain(s string) bool {
-	if len(s) == 0 || len(s) > 63 {
-		return false
-	}
-	for i, r := range s {
-		ok := r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-'
-		if !ok || (r == '-' && i == 0) {
-			return false
-		}
-	}
-	return true
-}
-
-func validToken(s string) bool {
-	for _, r := range s {
-		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-'
-		if !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func validEmail(s string) bool {
-	at := strings.IndexByte(s, '@')
-	return at > 0 && strings.IndexByte(s[at:], '.') > 1 && !strings.ContainsAny(s, " \t")
-}
-
-// Manager ties DuckDNS + ACME + certificate installation together
+// Manager ties DNSPod + ACME + certificate installation together
 // (OwnDomainManager.kt): 6 h cadence, 30-day renewal threshold and the
-// 2/4/8/16/30-minute failure backoff.
+// transient/hard failure backoff ladders.
 type Manager struct {
 	dir    string
 	config OwnDomainConfig
@@ -95,6 +36,7 @@ type Manager struct {
 	failures          int
 	lastRecordAddress string
 	lastRecordAt      time.Time
+	lastAttemptedAddr string
 	running           bool
 	forceCh           chan struct{}
 	stopped           bool
@@ -103,12 +45,15 @@ type Manager struct {
 	InstallHook func(chainPEM, keyPEM []byte) error
 	// SharedAddress returns the address to publish (the Tesla compat IP).
 	SharedAddress func() string
+	// HTTPClient overrides the client used for DNSPod calls (tests).
+	HTTPClient *http.Client
 	// now allows tests to control the clock.
 	now func() time.Time
 }
 
 // NewManager builds the manager.
 func NewManager(dir string, config OwnDomainConfig) *Manager {
+	config.Normalize()
 	return &Manager{
 		dir:     dir,
 		config:  config,
@@ -120,6 +65,7 @@ func NewManager(dir string, config OwnDomainConfig) *Manager {
 
 // SetConfig updates the configuration.
 func (m *Manager) SetConfig(cfg OwnDomainConfig) {
+	cfg.Normalize()
 	m.mu.Lock()
 	m.config = cfg
 	m.mu.Unlock()
@@ -204,6 +150,7 @@ func (m *Manager) runOnce(force bool) {
 		return
 	}
 	cfg := m.config
+	cfg.Normalize()
 	m.running = true
 	m.mu.Unlock()
 	defer func() {
@@ -227,9 +174,17 @@ func (m *Manager) runOnce(force bool) {
 	if m.SharedAddress != nil {
 		address = m.SharedAddress()
 	}
+	// A new uplink restarts the backoff: the previous failures were about the
+	// old network (OwnDomainManager.runOnce).
+	m.mu.Lock()
+	if address != m.lastAttemptedAddr {
+		m.failures = 0
+		m.lastAttemptedAddr = address
+	}
+	m.mu.Unlock()
 	m.setState("检查中", "")
 
-	// 1. DuckDNS A record (skip when fresh and unchanged).
+	// 1. DNSPod A record (skip when fresh and unchanged).
 	if err := m.updateRecord(cfg, address, force); err != nil {
 		m.fail(err.Error())
 		return
@@ -249,10 +204,10 @@ func (m *Manager) runOnce(force bool) {
 		}
 	}
 
-	// 3. Issue via ACME DNS-01.
+	// 3. Issue via ACME DNS-01 (DNSPod record API).
 	m.setState("申请中", "")
 	directory := ProductionDirectory
-	chainPEM, keyPEM, err := IssueCertificate(directory, cfg.Email, cfg.Domain(), cfg.Token, 0)
+	chainPEM, keyPEM, err := IssueCertificate(cfg, directory, m.httpClient())
 	if err != nil {
 		m.fail(err.Error())
 		return
@@ -288,7 +243,7 @@ func (m *Manager) CheckOnce() error {
 	return nil
 }
 
-// updateRecord refreshes the DuckDNS A record with the 6 h freshness rule.
+// updateRecord refreshes the DNSPod A record with the 6 h freshness rule.
 func (m *Manager) updateRecord(cfg OwnDomainConfig, address string, force bool) error {
 	m.mu.Lock()
 	fresh := m.lastRecordAddress == address && m.now().Sub(m.lastRecordAt) < RecordRefresh
@@ -299,19 +254,22 @@ func (m *Manager) updateRecord(cfg OwnDomainConfig, address string, force bool) 
 	if address == "" {
 		return fmt.Errorf("没有可用的访问地址")
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	result := UpdateAddress(client, cfg.Subdomain, cfg.Token, address)
-	if result.Err != nil {
-		return result.Err
-	}
-	if !result.OK {
-		return fmt.Errorf("DuckDNS 更新解析失败：%s", truncate(result.Body, 160))
+	if err := DnspodUpdateAddress(m.httpClient(), cfg, address); err != nil {
+		return fmt.Errorf("DNSPod 更新解析失败：%w", err)
 	}
 	m.mu.Lock()
 	m.lastRecordAddress = address
 	m.lastRecordAt = m.now()
 	m.mu.Unlock()
 	return nil
+}
+
+// httpClient returns the DNSPod HTTP client, defaulting to a bounded timeout.
+func (m *Manager) httpClient() *http.Client {
+	if m.HTTPClient != nil {
+		return m.HTTPClient
+	}
+	return &http.Client{Timeout: 30 * time.Second}
 }
 
 func (m *Manager) fail(message string) {
@@ -321,10 +279,7 @@ func (m *Manager) fail(message string) {
 	if m.failures > MaxFailures {
 		m.failures = MaxFailures
 	}
-	delay := RetryMin << (m.failures - 1)
-	if delay > RetryMax || m.failures <= 0 {
-		delay = RetryMax
-	}
+	delay := RetryDelay(m.failures, IsTransientFailure(message))
 	m.state.Phase = "失败"
 	m.state.Message = "证书或解析失败；现有证书保持不变"
 	m.state.LastError = truncate(message, 500)
@@ -378,12 +333,16 @@ func hasInternet() bool {
 	if !routable {
 		return false
 	}
-	conn, err := net.DialTimeout("tcp", "1.1.1.1:443", 2*time.Second)
-	if err != nil {
-		return false
+	// Mainland-reachable targets first: 1.1.1.1 is frequently blocked even
+	// when the tether has working internet.
+	for _, target := range []string{"223.5.5.5:443", "119.29.29.29:443", "1.1.1.1:443"} {
+		conn, err := net.DialTimeout("tcp", target, 2*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
 	}
-	_ = conn.Close()
-	return true
+	return false
 }
 
 // LoadTLSIdentity builds a tls.Certificate from stored PEM files.

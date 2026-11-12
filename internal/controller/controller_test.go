@@ -118,6 +118,23 @@ type fakeUplink struct{}
 func (fakeUplink) IsAssociated() bool                                              { return true }
 func (fakeUplink) AwaitAssociation(timeout time.Duration, cancel func() bool) bool { return true }
 
+type blockingUplink struct{ entered chan struct{} }
+
+func (u blockingUplink) IsAssociated() bool { return false }
+func (u blockingUplink) AwaitAssociation(timeout time.Duration, cancel func() bool) bool {
+	close(u.entered)
+	for !cancel() {
+		time.Sleep(time.Millisecond)
+	}
+	return false
+}
+
+type stubMfi struct{}
+
+func (stubMfi) ProtocolMajor() int                   { return 2 }
+func (stubMfi) ReadCertificate(int) ([]byte, error)  { return nil, nil }
+func (stubMfi) SignChallenge([]byte) ([]byte, error) { return nil, nil }
+
 func TestControllerWirelessBringUp(t *testing.T) {
 	// 1. AirPlay listener on a loopback port.
 	cfg := airplay.DefaultConfig("AA:BB:CC:DD:EE:FF")
@@ -145,7 +162,7 @@ func TestControllerWirelessBringUp(t *testing.T) {
 	statuses := make(chan Status, 16)
 	controller := NewController(&cfg, identity, pairings, nil /* no MFi assets */, fakeUplink{},
 		&fakeOpener{addr: ln.Addr().String()}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)},
-		session, sink, false, func(s Status) { statuses <- s }, func(m string) { t.Log(m) })
+		session, sink, func(s Status) { statuses <- s }, func(m string) { t.Log(m) })
 
 	// Without MFi authenticator the flow must fail cleanly with retries.
 	go controller.Start()
@@ -157,6 +174,63 @@ func TestControllerWirelessBringUp(t *testing.T) {
 	case <-time.After(3 * time.Second):
 	}
 	controller.Close()
+}
+
+func TestControllerStartInitializesGeneration(t *testing.T) {
+	cfg := airplay.DefaultConfig("AA:BB:CC:DD:EE:FF")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uplink := blockingUplink{entered: make(chan struct{})}
+	controller := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, uplink,
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)},
+		web.NewSession(nil, 1280, 720), nil, nil, nil)
+	if !controller.Start() {
+		t.Fatal("first start request was rejected")
+	}
+	select {
+	case <-uplink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("controller did not enter the blocked startup stage")
+	}
+	if controller.Start() {
+		t.Fatal("duplicate start request was accepted")
+	}
+	controller.mu.Lock()
+	generation := controller.generation
+	controller.mu.Unlock()
+	if generation != 1 {
+		t.Fatalf("initial generation: %d, want 1", generation)
+	}
+	controller.Close()
+}
+
+func TestBeginHandoffCompletesWhenTunnelWasAlreadyReady(t *testing.T) {
+	statuses := make(chan Status, 1)
+	controller := &Controller{
+		generation:  1,
+		tunnelReady: true,
+		report:      func(status Status) { statuses <- status },
+		logger:      func(string) {},
+	}
+
+	controller.beginHandoff(1)
+
+	select {
+	case status := <-statuses:
+		if status.Phase != PhaseWirelessActive {
+			t.Fatalf("handoff status = %q, want %q", status.Phase, PhaseWirelessActive)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handoff did not complete when the tunnel was already ready")
+	}
+	controller.mu.Lock()
+	activeReported := controller.activeReported
+	controller.mu.Unlock()
+	if !activeReported {
+		t.Fatal("wireless handoff was not marked active")
+	}
 }
 
 // serveFakePhone runs a minimal phone-side engine: marker, initiate SYN,
@@ -183,5 +257,60 @@ func serveFakePhone(t *testing.T, ln net.Listener, phone *fakePhone) {
 			}
 			return
 		}
+	}
+}
+
+// TestDisplaySizeMemory pins the last-handshake-size behaviour: the size a
+// session negotiated is persisted, and a browser viewport is adopted for the
+// next handshake instead of the 1280x720 fallback.
+func TestDisplaySizeMemory(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil,
+		session, NewSink(session), nil, nil)
+
+	var saved [][2]int
+	ctrl.DisplaySizeSink = func(width, height int) {
+		saved = append(saved, [2]int{width, height})
+	}
+	listener := ctrl.sessionListener(1).(*airplay.ListenerAdapter)
+	listener.OnSessionActiveFn(nil)
+	if len(saved) != 1 || saved[0] != [2]int{1280, 720} {
+		t.Fatalf("negotiated size not persisted: %v", saved)
+	}
+
+	ctrl.SetPendingDisplaySize(1600, 900)
+	if width, height := session.Size(); width != 1600 || height != 900 {
+		t.Fatalf("session size: %d x %d", width, height)
+	}
+	if cfg.Main.WidthPixels != 1600 || cfg.Main.HeightPixels != 900 {
+		t.Fatalf("config size: %+v", cfg.Main)
+	}
+}
+
+func TestFirstAirPlayTCPStopsStartupWatchdog(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil,
+		web.NewSession(nil, 1280, 720), nil, nil, nil)
+	ctrl.generation = 1
+	ctrl.firstTCPTimer = time.NewTimer(time.Hour)
+	listener := ctrl.sessionListener(1).(*airplay.ListenerAdapter)
+
+	listener.OnTCPAcceptedFn(nil)
+	if ctrl.firstTCPTimer != nil {
+		t.Fatal("first TCP accept must stop and clear the startup watchdog")
+	}
+	ctrl.recover(1, "No AirPlay TCP after CarPlay StartSession")
+	if ctrl.generation != 1 {
+		t.Fatal("a generation with an accepted AirPlay TCP must not be recovered")
 	}
 }

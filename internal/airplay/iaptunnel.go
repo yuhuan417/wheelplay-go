@@ -3,6 +3,7 @@ package airplay
 import (
 	"crypto/cipher"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -50,8 +51,10 @@ type IapTunnel struct {
 	aead        cipher.AEAD
 	readCounter uint64
 	readBuf     []byte
+	packageBuf  []byte
 	peerOnce    sync.Once
 	peerCh      chan struct{}
+	done        chan struct{}
 	closed      bool
 	onClosed    func(err error)
 	closedMu    sync.Mutex
@@ -75,6 +78,7 @@ func NewIapTunnel(bindIP net.IP, key []byte, listener IapTunnelListener) (*IapTu
 		ln:       ln,
 		aead:     aead,
 		peerCh:   make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	if bindIP.To4() != nil {
 		// Secondary listener on the opposite family, best effort.
@@ -92,21 +96,56 @@ func (t *IapTunnel) Port() int {
 
 // Serve accepts the phone connection and pumps decrypted frames.
 func (t *IapTunnel) Serve() {
-	go func() {
-		if t.ln6 != nil {
-			conn, err := t.ln6.Accept()
-			if err == nil {
-				t.registerPeer(conn)
-			}
-		}
-	}()
-	conn, err := t.ln.Accept()
-	if err != nil {
-		t.finish(err)
-		return
+	listeners := []net.Listener{t.ln}
+	if t.ln6 != nil {
+		listeners = append(listeners, t.ln6)
 	}
-	t.registerPeer(conn)
-	t.readLoop(conn)
+	accepted := make(chan net.Conn)
+	acceptErrors := make(chan error, len(listeners))
+	for _, listener := range listeners {
+		go func(listener net.Listener) {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					select {
+					case acceptErrors <- err:
+					case <-t.done:
+					}
+					return
+				}
+				select {
+				case accepted <- conn:
+				case <-t.done:
+					_ = conn.Close()
+					return
+				}
+			}
+		}(listener)
+	}
+
+	failed := 0
+	for {
+		select {
+		case conn := <-accepted:
+			if !t.registerPeer(conn) {
+				continue
+			}
+			t.resetPeerState()
+			if err := t.readLoop(conn); err != nil {
+				t.finish(err)
+				return
+			}
+			t.clearPeer(conn)
+		case err := <-acceptErrors:
+			failed++
+			if failed == len(listeners) {
+				t.finish(err)
+				return
+			}
+		case <-t.done:
+			return
+		}
+	}
 }
 
 // AwaitPeer blocks until the phone connects or the tunnel closes.
@@ -124,17 +163,19 @@ func (t *IapTunnel) AwaitPeer(timeout time.Duration) bool {
 	select {
 	case <-t.peerCh:
 		return true
+	case <-t.done:
+		return false
 	case <-timer.C:
 		return false
 	}
 }
 
-func (t *IapTunnel) registerPeer(conn net.Conn) {
+func (t *IapTunnel) registerPeer(conn net.Conn) bool {
 	t.mu.Lock()
 	if t.peer != nil {
 		t.mu.Unlock()
 		_ = conn.Close()
-		return
+		return false
 	}
 	t.peer = conn
 	t.mu.Unlock()
@@ -142,10 +183,27 @@ func (t *IapTunnel) registerPeer(conn net.Conn) {
 		_ = tc.SetNoDelay(true)
 	}
 	t.peerOnce.Do(func() { close(t.peerCh) })
+	return true
 }
 
-func (t *IapTunnel) readLoop(conn net.Conn) {
-	defer t.finish(nil)
+func (t *IapTunnel) resetPeerState() {
+	t.mu.Lock()
+	t.readCounter = 0
+	t.readBuf = nil
+	t.packageBuf = nil
+	t.mu.Unlock()
+}
+
+func (t *IapTunnel) clearPeer(conn net.Conn) {
+	_ = conn.Close()
+	t.mu.Lock()
+	if t.peer == conn {
+		t.peer = nil
+	}
+	t.mu.Unlock()
+}
+
+func (t *IapTunnel) readLoop(conn net.Conn) error {
 	buf := make([]byte, iapReadChunkBytes)
 	for {
 		n, err := conn.Read(buf)
@@ -155,14 +213,17 @@ func (t *IapTunnel) readLoop(conn net.Conn) {
 			out, parseErr := t.drainLocked()
 			t.mu.Unlock()
 			if parseErr != nil {
-				return
+				return parseErr
 			}
 			if len(out) > 0 {
 				t.listener.OnIap(out)
 			}
 		}
 		if err != nil {
-			return
+			if err == io.EOF {
+				return nil
+			}
+			return err
 		}
 	}
 }
@@ -174,8 +235,12 @@ func (t *IapTunnel) drainLocked() ([]byte, error) {
 		if len(t.readBuf) < iapFrameHeaderLen {
 			break
 		}
-		total := iapFrameHeaderLen + int(binary.LittleEndian.Uint16(t.readBuf[:2]))
-		if total < iapFrameHeaderLen+iapTagSize || len(t.readBuf) < total {
+		payloadLen := int(binary.LittleEndian.Uint16(t.readBuf[:2]))
+		if payloadLen > maxPayload {
+			return out, fmt.Errorf("iAP tunnel: bad frame length %d", payloadLen)
+		}
+		total := iapFrameHeaderLen + payloadLen + iapTagSize
+		if len(t.readBuf) < total {
 			break
 		}
 		nonce := Nonce64(t.readCounter)
@@ -185,7 +250,12 @@ func (t *IapTunnel) drainLocked() ([]byte, error) {
 		}
 		t.readCounter++
 		t.readBuf = t.readBuf[total:]
-		out = append(out, extractComm(plaintext)...)
+		t.packageBuf = append(t.packageBuf, plaintext...)
+		packageData, err := t.drainPackagesLocked()
+		if err != nil {
+			return out, err
+		}
+		out = append(out, packageData...)
 	}
 	if len(t.readBuf) > 0 {
 		t.readBuf = append([]byte{}, t.readBuf...)
@@ -195,22 +265,26 @@ func (t *IapTunnel) drainLocked() ([]byte, error) {
 	return out, nil
 }
 
-// extractComm pulls raw iAP2 bytes out of APTransportPackage records.
-func extractComm(plaintext []byte) []byte {
+// drainPackagesLocked extracts complete APTransportPackage records while retaining a fragment.
+func (t *IapTunnel) drainPackagesLocked() ([]byte, error) {
 	var out []byte
 	pos := 0
-	for pos+iapPackageHeader <= len(plaintext) {
-		size := int(binary.BigEndian.Uint32(plaintext[pos : pos+4]))
-		if size < iapPackageHeader || size > iapMaxPackage || pos+size > len(plaintext) {
+	for pos+iapPackageHeader <= len(t.packageBuf) {
+		size := int(binary.BigEndian.Uint32(t.packageBuf[pos : pos+4]))
+		if size < iapPackageHeader || size > iapMaxPackage {
+			return out, fmt.Errorf("iAP tunnel: invalid APTransportPackage size %d", size)
+		}
+		if pos+size > len(t.packageBuf) {
 			break
 		}
-		msgType := binary.BigEndian.Uint32(plaintext[pos+iapMessageTypeOff : pos+iapMessageTypeOff+4])
+		msgType := binary.BigEndian.Uint32(t.packageBuf[pos+iapMessageTypeOff : pos+iapMessageTypeOff+4])
 		if msgType == iapMsgTypeComm {
-			out = append(out, plaintext[pos+iapPackageHeader:pos+size]...)
+			out = append(out, t.packageBuf[pos+iapPackageHeader:pos+size]...)
 		}
 		pos += size
 	}
-	return out
+	t.packageBuf = append(t.packageBuf[:0], t.packageBuf[pos:]...)
+	return out, nil
 }
 
 func (t *IapTunnel) finish(err error) {
@@ -233,16 +307,21 @@ func (t *IapTunnel) Close() {
 		return
 	}
 	t.closed = true
+	close(t.done)
 	t.closedMu.Unlock()
-	_ = t.ln.Close()
-	if t.ln6 != nil {
-		_ = t.ln6.Close()
-	}
+	t.closeListeners()
 	t.mu.Lock()
 	peer := t.peer
 	t.mu.Unlock()
 	if peer != nil {
 		_ = peer.Close()
+	}
+}
+
+func (t *IapTunnel) closeListeners() {
+	_ = t.ln.Close()
+	if t.ln6 != nil {
+		_ = t.ln6.Close()
 	}
 }
 

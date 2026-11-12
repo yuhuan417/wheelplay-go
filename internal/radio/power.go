@@ -26,11 +26,12 @@ type Power struct {
 	// When empty, the manager tries hostapd and then nmcli.
 	HotspotStart string
 
-	mu          sync.Mutex
-	suspended   bool
-	lastStandby time.Time
-	wakeGen     uint64
-	logger      func(string)
+	mu             sync.Mutex
+	suspended      bool
+	lastStandby    time.Time
+	wakeGen        uint64
+	pendingStandby uint64
+	logger         func(string)
 
 	bluetoothEnabled func() bool
 	setBluetooth     func(bool) error
@@ -157,14 +158,29 @@ func (p *Power) EnterStandby() bool {
 		return true
 	}
 	p.lastStandby = now
+	// A wake may arrive while the slow power-off script is still running; the
+	// captured generation lets this worker notice and step aside instead of
+	// tearing down the radios of a device that has already woken up.
+	p.wakeGen++
+	generation := p.wakeGen
+	p.pendingStandby = 0
 	p.mu.Unlock()
 
+	if p.standbyAborted(generation) {
+		p.logger("Standby aborted: the device woke before the radio power-off started")
+		return false
+	}
 	btWasOn := false
 	if p.bluetoothEnabled != nil {
 		btWasOn = p.bluetoothEnabled()
 	}
 	if btWasOn && p.setBluetooth != nil {
 		_ = p.setBluetooth(false)
+	}
+	if p.standbyAborted(generation) {
+		p.logger("Standby aborted after Bluetooth was disabled: the device woke")
+		p.WakeFromStandby()
+		return false
 	}
 	if p.Runner == nil || !p.Runner.Available() {
 		p.logger("Standby radio power-off skipped: no root")
@@ -176,6 +192,11 @@ func (p *Power) EnterStandby() bool {
 	if _, err := p.Runner.Run(buildStandbyScript()); err != nil {
 		p.logger("standby script failed: " + err.Error())
 	}
+	if p.standbyAborted(generation) {
+		p.logger("Standby raced with a wake; restoring radios")
+		p.WakeFromStandby()
+		return false
+	}
 	// Verify with up to 3 checks 500 ms apart, then force.
 	verified := p.awaitRadioOff()
 	if !verified {
@@ -185,10 +206,58 @@ func (p *Power) EnterStandby() bool {
 		verified = p.awaitRadioOff()
 	}
 	p.mu.Lock()
+	if p.wakeGen != generation {
+		p.mu.Unlock()
+		p.logger("Standby raced with a wake; restoring radios")
+		p.WakeFromStandby()
+		return false
+	}
 	p.suspended = true
 	p.mu.Unlock()
 	p.logger(fmt.Sprintf("standby radios off verified=%v", verified))
 	return verified
+}
+
+// standbyAborted reports whether a wake happened since generation was taken.
+func (p *Power) standbyAborted(generation uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.wakeGen != generation
+}
+
+// ScheduleStandbyAfter enters standby after delay unless external power comes
+// back first: car-charger rails dip for a second or two when the ignition is
+// toggled, and acting on the first edge tore a live session down
+// (PowerSaveStandbyTest.schedulePowerLossStandby).
+func (p *Power) ScheduleStandbyAfter(delay time.Duration) {
+	p.mu.Lock()
+	p.wakeGen++
+	generation := p.wakeGen
+	p.pendingStandby = generation
+	p.mu.Unlock()
+	if delay <= 0 {
+		p.EnterStandby()
+		return
+	}
+	time.AfterFunc(delay, func() {
+		p.mu.Lock()
+		fire := p.pendingStandby == generation && p.wakeGen == generation
+		if fire {
+			p.pendingStandby = 0
+		}
+		p.mu.Unlock()
+		if fire {
+			p.EnterStandby()
+		}
+	})
+}
+
+// CancelPendingStandby drops a scheduled standby (the power dip recovered).
+func (p *Power) CancelPendingStandby() {
+	p.mu.Lock()
+	p.pendingStandby = 0
+	p.wakeGen++
+	p.mu.Unlock()
 }
 
 func (p *Power) awaitRadioOff() bool {

@@ -71,6 +71,7 @@ func AudioFormatFromBits(bits uint64, payloadType int, audioType string) AudioFo
 	case bits&0x70000000 != 0:
 		f.IsOpus = true
 		f.SampleRate = 48000
+		f.Channels = 1
 		switch {
 		case bits&0x40000000 != 0:
 			f.RtpClockRate = 48000
@@ -320,16 +321,7 @@ func AdtsFrame(aac []byte, sampleRate int, channels int) []byte {
 	return append(out, aac...)
 }
 
-// DeriveDataStreamInputKey derives the microphone uplink key.
-func DeriveDataStreamInputKey(shared []byte, connectionID string) ([]byte, error) {
-	return derive32(shared, DataStreamSalt+connectionID, DataStreamInputKey)
-}
-
 // derive32 is the shared HKDF-SHA512 helper.
 func derive32(shared []byte, salt, info string) ([]byte, error) {
-	out := make([]byte, 32)
-	if _, err := hkdf.Key(sha512.New, shared, []byte(salt), info, 32); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return hkdf.Key(sha512.New, shared, []byte(salt), info, 32)
 }

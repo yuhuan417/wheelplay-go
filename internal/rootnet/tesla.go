@@ -1,71 +1,15 @@
 package rootnet
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
-
-// Config persists the Tesla compatibility settings (TeslaHttpConfig.kt).
-type Config struct {
-	Enabled          bool   `json:"enabled"`
-	Address          string `json:"address"`
-	HTTPMappingPort  int    `json:"httpMappingPort"`
-	HTTPSMappingPort int    `json:"httpsMappingPort"`
-	ProbeResponder   bool   `json:"probeResponder"`
-}
-
-// DefaultConfig returns the documented defaults.
-func DefaultConfig() Config {
-	return Config{Address: "100.96.0.1", HTTPMappingPort: 80, HTTPSMappingPort: 443}
-}
-
-// Validate checks the configuration.
-func (c *Config) Validate() error {
-	if c.Address == "" {
-		return errors.New("请输入可供热点访问的 IPv4 单播地址")
-	}
-	if !isValidSharedAddress(c.Address) {
-		return errors.New("请输入可供热点访问的 IPv4 单播地址")
-	}
-	if c.HTTPMappingPort < 1 || c.HTTPMappingPort > 1023 || c.HTTPSMappingPort < 1 || c.HTTPSMappingPort > 1023 {
-		return errors.New("映射端口必须为 1–1023")
-	}
-	if c.HTTPMappingPort == c.HTTPSMappingPort {
-		return errors.New("HTTP 与 HTTPS 映射端口不能相同")
-	}
-	return nil
-}
-
-// Save/Load persist the config as JSON in the state directory.
-func (c *Config) Save(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, "tesla_http.json"), data, 0o600)
-}
-
-// LoadConfig reads the persisted config, falling back to defaults.
-func LoadConfig(dir string) Config {
-	cfg := DefaultConfig()
-	data, err := os.ReadFile(filepath.Join(dir, "tesla_http.json"))
-	if err != nil {
-		return cfg
-	}
-	_ = json.Unmarshal(data, &cfg)
-	return cfg
-}
 
 // Status is the user-facing routing state (TeslaHttpStatus).
 type Status struct {
@@ -82,32 +26,31 @@ type Status struct {
 // Compatibility owns the routing reconcile loop, the probe DNS responder and
 // the routing transaction lifecycle.
 type Compatibility struct {
-	dir    string
 	runner RootRunner
 
+	lifecycleMu           sync.Mutex
 	mu                    sync.Mutex
-	config                Config
 	status                Status
 	session               *RootSession
 	plan                  *Plan
 	probeSrv              *ProbeServer
 	stopped               bool
 	startupCleanupFailure bool
-	failedPlanKey         string
 
-	httpPort      int
-	httpsPort     int
-	httpsReady    bool
-	probeRequests *int64
-	wakeCh        chan struct{}
+	httpPort         int
+	httpsPort        int
+	httpsReady       bool
+	probeRequests    *int64
+	uplinkOnline     func() bool
+	upstreamOverride []string
+	accessDomain     string
+	wakeCh           chan struct{}
 }
 
 // NewCompatibility builds the manager.
-func NewCompatibility(dir string, runner RootRunner) *Compatibility {
+func NewCompatibility(runner RootRunner) *Compatibility {
 	return &Compatibility{
-		dir:    dir,
 		runner: runner,
-		config: LoadConfig(dir),
 		wakeCh: make(chan struct{}, 1),
 	}
 }
@@ -130,40 +73,28 @@ func (c *Compatibility) SetProbeCounter(counter *int64) {
 	c.mu.Unlock()
 }
 
-// Config returns the current configuration.
-func (c *Compatibility) Config() Config {
+// SetUplinkOnline wires the cached uplink state used by the probe DNS
+// responder: with a working uplink the car resolves the real services.
+func (c *Compatibility) SetUplinkOnline(online func() bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.config
-}
-
-// SaveConfig persists and reconciles.
-func (c *Compatibility) SaveConfig(cfg Config) error {
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	addressChanged := cfg.Address != c.config.Address
-	c.config = cfg
+	c.uplinkOnline = online
 	c.mu.Unlock()
-	if err := cfg.Save(c.dir); err != nil {
-		return err
-	}
-	if addressChanged {
-		c.OnAddressChanged(cfg.Address)
-	}
-	c.wake()
-	return nil
 }
 
-// OnAddressChanged lets the caller regenerate the HTTPS certificate.
-var onAddressChangedHook func(address string)
+// SetProbeUpstream overrides the resolvers used for forwarded probe queries
+// (--probe-upstream); empty means discover from the system.
+func (c *Compatibility) SetProbeUpstream(servers []string) {
+	c.mu.Lock()
+	c.upstreamOverride = append([]string{}, servers...)
+	c.mu.Unlock()
+}
 
-// OnAddressChanged notifies external listeners about address changes.
-func (c *Compatibility) OnAddressChanged(address string) {
-	if onAddressChangedHook != nil {
-		onAddressChangedHook(address)
-	}
+// SetAccessDomain configures the Tesla hostname answered locally with the
+// AP-local public-address alias.
+func (c *Compatibility) SetAccessDomain(host string) {
+	c.mu.Lock()
+	c.accessDomain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	c.mu.Unlock()
 }
 
 func (c *Compatibility) wake() {
@@ -179,7 +110,7 @@ func (c *Compatibility) Status() Status {
 	defer c.mu.Unlock()
 	out := c.status
 	if c.probeRequests != nil {
-		out.ProbeRequests = *c.probeRequests
+		out.ProbeRequests = atomic.LoadInt64(c.probeRequests)
 	}
 	return out
 }
@@ -205,12 +136,16 @@ func (c *Compatibility) Run() {
 
 // Stop tears everything down.
 func (c *Compatibility) Stop() {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 	c.mu.Lock()
 	c.stopped = true
 	session := c.session
 	probe := c.probeSrv
 	c.session = nil
 	c.probeSrv = nil
+	c.plan = nil
+	c.status = Status{}
 	c.mu.Unlock()
 	if probe != nil {
 		probe.Stop()
@@ -218,6 +153,34 @@ func (c *Compatibility) Stop() {
 	if session != nil {
 		_ = session.Close()
 	}
+	c.wake()
+}
+
+// downstreamScore ranks a candidate hotspot interface. uap0/wlp* are the
+// usual Linux AP names (hostapd.conf interface=), in addition to Android's
+// ap*/softap* and wlan*.
+func downstreamScore(name, address string) (int, bool) {
+	name = strings.ToLower(name)
+	score := 0
+	switch {
+	case strings.HasPrefix(name, "ap") || strings.HasPrefix(name, "uap") || strings.Contains(name, "softap"):
+		score = 100
+	case strings.HasPrefix(name, "p2p"):
+		score = 80
+	case strings.HasPrefix(name, "wlan") || strings.HasPrefix(name, "wlp"):
+		score = 70
+	case strings.HasPrefix(name, "br") || strings.HasPrefix(name, "eth"):
+		score = 40
+	default:
+		return 0, false
+	}
+	switch {
+	case strings.HasPrefix(address, "192.168."):
+		score += 30
+	case isSiteLocal(address):
+		score += 20
+	}
+	return score, true
 }
 
 // detectDownstreams finds hotspot-like interfaces with IPv4 connectivity.
@@ -231,30 +194,12 @@ func detectDownstreams(excludeAddress string) []Downstream {
 	}
 	var candidates []candidate
 	for _, info := range all {
-		name := strings.ToLower(info.Name)
-		score := 0
-		switch {
-		case strings.HasPrefix(name, "ap") || strings.Contains(name, "softap"):
-			score = 100
-		case strings.HasPrefix(name, "p2p"):
-			score = 80
-		case strings.HasPrefix(name, "wlan"):
-			score = 70
-		case strings.HasPrefix(name, "br") || strings.HasPrefix(name, "eth"):
-			score = 40
-		default:
-			continue
-		}
-		if strings.HasPrefix(info.Address, "192.168.") {
-			score += 30
-		} else if isSiteLocal(info.Address) {
-			score += 20
-		}
-		if info.Address == excludeAddress {
+		score, ok := downstreamScore(info.Name, info.Address)
+		if !ok || info.Address == excludeAddress {
 			continue
 		}
 		candidates = append(candidates, candidate{
-			d:     Downstream{Name: info.Name, Index: info.Index, Subnet: info.Subnet},
+			d:     Downstream{Name: info.Name, Index: info.Index, Address: info.Address, Subnet: info.Subnet},
 			score: score,
 		})
 	}
@@ -271,39 +216,27 @@ func isSiteLocal(address string) bool {
 	return ip != nil && ip.IsPrivate()
 }
 
-// buildPlan derives the plan from config + listeners (updateRouting).
+// buildPlan derives the fixed Tesla routing plan from the live listeners.
 func (c *Compatibility) buildPlan() (*Plan, error) {
 	c.mu.Lock()
-	cfg := c.config
 	httpPort := c.httpPort
 	httpsPort := 0
 	if c.httpsReady {
 		httpsPort = c.httpsPort
 	}
-	probe := cfg.ProbeResponder
 	c.mu.Unlock()
 
-	if httpPort == 0 {
+	if httpPort == 0 && httpsPort == 0 {
 		return nil, errors.New("请先启动 Web 监听")
 	}
-	downstreams := detectDownstreams(cfg.Address)
+	downstreams := detectDownstreams(SharedAddress)
 	if len(downstreams) == 0 {
 		return nil, errors.New("请先开启系统热点；未检测到可共享的 IPv4 热点接口")
 	}
-	for _, d := range downstreams {
-		if d.Gateway() == cfg.Address {
-			return nil, errors.New("共享 IP 与热点网关相同，请选择其他地址")
-		}
-	}
 	plan := &Plan{
-		Address:          cfg.Address,
-		HTTPPort:         httpPort,
-		HTTPSPort:        httpsPort,
-		HTTPMappingPort:  cfg.HTTPMappingPort,
-		HTTPSMappingPort: cfg.HTTPSMappingPort,
-		Downstreams:      downstreams,
-		Probe:            probe && cfg.HTTPMappingPort == 80,
-		DNSPort:          dnsProbePort,
+		HTTPPort:    httpPort,
+		HTTPSPort:   httpsPort,
+		Downstreams: downstreams,
 	}
 	if err := plan.validate(); err != nil {
 		return nil, err
@@ -315,15 +248,17 @@ func planKey(p *Plan) string {
 	if p == nil {
 		return ""
 	}
-	key := fmt.Sprintf("%s/%d/%d/%d/%d/%v", p.Address, p.HTTPPort, p.HTTPSPort, p.HTTPMappingPort, p.HTTPSMappingPort, p.Probe)
+	key := fmt.Sprintf("%d/%d", p.HTTPPort, p.HTTPSPort)
 	for _, d := range p.Downstreams {
 		key += "|" + d.Name + "/" + d.Subnet
 	}
 	return key
 }
 
-// reconcile converges the routing state with the configuration.
+// reconcile keeps the Tesla routes aligned with the listeners and hotspot.
 func (c *Compatibility) reconcile() {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
@@ -334,19 +269,8 @@ func (c *Compatibility) reconcile() {
 		c.mu.Unlock()
 		return
 	}
-	cfg := c.config
-	if !cfg.Enabled {
-		if !c.runner.Available() {
-			c.status = Status{Error: "尚未请求 Root 权限"}
-			c.mu.Unlock()
-			return
-		}
-		c.mu.Unlock()
-		c.teardownLocked()
-		return
-	}
 	if !c.runner.Available() {
-		c.status = Status{Error: "请先请求 Root 权限"}
+		c.status = Status{Error: "Tesla 网络需要以 root 运行或配置免密 sudo"}
 		c.mu.Unlock()
 		return
 	}
@@ -354,11 +278,13 @@ func (c *Compatibility) reconcile() {
 
 	plan, err := c.buildPlan()
 	if err != nil {
-		c.mu.Lock()
-		c.status = Status{Error: err.Error(), Address: cfg.Address, Probe: cfg.ProbeResponder}
-		c.mu.Unlock()
 		// Tear down a stale session whose plan no longer applies.
 		c.teardownLocked()
+		c.mu.Lock()
+		if !c.startupCleanupFailure {
+			c.status = Status{Error: err.Error(), Address: SharedAddress, Probe: true}
+		}
+		c.mu.Unlock()
 		return
 	}
 	c.mu.Lock()
@@ -366,16 +292,16 @@ func (c *Compatibility) reconcile() {
 	session := c.session
 	c.mu.Unlock()
 
-	if session != nil && current != nil && planKey(current) == planKey(plan) {
+	if session != nil && current != nil && planKey(current) == planKey(plan) && session.Running() {
 		// Up to date; ensure the probe responder is bound.
-		c.reconcileProbe(plan)
+		c.reconcileProbe()
 		return
 	}
 	if session != nil {
 		// Plan changed: replace the transaction.
 		if err := session.Close(); err != nil {
 			c.mu.Lock()
-			c.failedPlanKey = planKey(current)
+			c.startupCleanupFailure = true
 			c.status = Status{Error: err.Error()}
 			c.mu.Unlock()
 			return
@@ -385,25 +311,11 @@ func (c *Compatibility) reconcile() {
 		c.plan = nil
 		c.mu.Unlock()
 	}
-	if c.failedPlanKey == planKey(plan) && c.session == nil {
-		// A denied/failed plan stays failed until the config changes.
-		c.mu.Lock()
-		c.status = Status{Error: "Root 路由安装失败：配置未变化", Address: plan.Address}
-		c.mu.Unlock()
-		return
-	}
 	newSession, err := StartPlan(c.runner, plan, 30*time.Second)
 	if err != nil {
-		cleanConfirmed := false
 		c.mu.Lock()
-		if c.lastSessionClean() {
-			cleanConfirmed = true
-		}
-		c.failedPlanKey = planKey(plan)
-		if !cleanConfirmed {
-			c.startupCleanupFailure = true
-		}
-		c.status = Status{Error: err.Error(), Address: plan.Address}
+		c.startupCleanupFailure = errors.Is(err, errCleanupUnconfirmed)
+		c.status = Status{Error: err.Error(), Address: SharedAddress}
 		c.mu.Unlock()
 		return
 	}
@@ -415,41 +327,37 @@ func (c *Compatibility) reconcile() {
 		names = append(names, d.Name)
 	}
 	c.status = Status{
-		Ready:            true,
-		Address:          plan.Address,
-		HTTPMappingPort:  plan.HTTPMappingPort,
-		HTTPSMappingPort: plan.HTTPSMappingPort,
-		Probe:            plan.Probe,
+		Ready:            false,
+		Address:          SharedAddress,
+		HTTPMappingPort:  HTTPMappingPort,
+		HTTPSMappingPort: 0,
+		Probe:            true,
 		Downstreams:      names,
 	}
+	if plan.HTTPSPort != 0 {
+		c.status.HTTPSMappingPort = HTTPSMappingPort
+	}
 	c.mu.Unlock()
-	c.reconcileProbe(plan)
+	c.reconcileProbe()
 }
 
-// lastSessionClean checks whether the previous session confirmed cleanup.
-func (c *Compatibility) lastSessionClean() bool {
-	// The previous session was already closed above; treat its diagnostics
-	// as unconfirmed only when it never saw the CLEAN marker.
-	return true
-}
-
-// reconcileProbe binds or releases the DNS responder.
-func (c *Compatibility) reconcileProbe(plan *Plan) {
+// reconcileProbe keeps the mandatory DNS responder available for dnsmasq.
+// The lifecycle mutex serializes this with route installation and Stop.
+func (c *Compatibility) reconcileProbe() {
 	c.mu.Lock()
-	cfg := c.config
-	need := cfg.Enabled && cfg.ProbeResponder && plan != nil && plan.Probe
 	probe := c.probeSrv
-	address := cfg.Address
+	uplink := c.uplinkOnline
+	counter := c.probeRequests
+	accessDomain := c.accessDomain
+	override := append([]string{}, c.upstreamOverride...)
 	c.mu.Unlock()
 
-	if need {
-		if probe != nil && probe.addr != "" {
-			return // already running
-		}
-		upstream := UpstreamFromResolvConf()
-		srv, err := StartProbeServer(address, upstream, dnsProbePort)
+	if probe == nil {
+		upstream := func() []string { return UpstreamResolvers(override) }
+		srv, err := StartProbeServer(upstream, accessDomain, dnsProbePort, uplink, counter)
 		if err != nil {
 			c.mu.Lock()
+			c.status.Ready = false
 			c.status.Error = "联网检测应答启动失败：" + err.Error()
 			c.mu.Unlock()
 			return
@@ -457,14 +365,11 @@ func (c *Compatibility) reconcileProbe(plan *Plan) {
 		c.mu.Lock()
 		c.probeSrv = srv
 		c.mu.Unlock()
-		return
 	}
-	if probe != nil {
-		probe.Stop()
-		c.mu.Lock()
-		c.probeSrv = nil
-		c.mu.Unlock()
-	}
+	c.mu.Lock()
+	c.status.Ready = true
+	c.status.Error = ""
+	c.mu.Unlock()
 }
 
 // teardownLocked closes any active transaction.
@@ -475,21 +380,17 @@ func (c *Compatibility) teardownLocked() {
 	c.session = nil
 	c.plan = nil
 	c.probeSrv = nil
-	c.failedPlanKey = ""
 	c.status = Status{}
 	c.mu.Unlock()
 	if probe != nil {
 		probe.Stop()
 	}
 	if session != nil {
-		_ = session.Close()
+		if err := session.Close(); err != nil {
+			c.mu.Lock()
+			c.startupCleanupFailure = true
+			c.status = Status{Error: err.Error()}
+			c.mu.Unlock()
+		}
 	}
-}
-
-// RequestRoot forces a fresh root availability check.
-func (c *Compatibility) RequestRoot() bool {
-	c.mu.Lock()
-	c.startupCleanupFailure = false
-	c.mu.Unlock()
-	return c.runner.Available()
 }

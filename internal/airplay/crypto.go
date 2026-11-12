@@ -15,26 +15,19 @@ import (
 
 // HKDF label constants from the protocol (AirPlayCrypto.kt, PairVerify.kt).
 const (
-	ControlSalt    = "Control-Salt"
-	ControlReadKey = "Control-Read-Encryption-Key"
-	ControlWrite   = "Control-Write-Encryption-Key"
-	EventsSalt     = "Events-Salt"
-	EventsWriteKey = "Events-Write-Encryption-Key"
-	// Note: the protocol string really is "Encryption-Keey" (sic) on the
-	// events read side; the Kotlin code carries the same typo.
-	EventsReadKey       = "Events-Read-Encryption-Keey"
+	ControlSalt         = "Control-Salt"
+	ControlReadKey      = "Control-Read-Encryption-Key"
+	ControlWrite        = "Control-Write-Encryption-Key"
+	EventsSalt          = "Events-Salt"
+	EventsWriteKey      = "Events-Write-Encryption-Key"
+	EventsReadKey       = "Events-Read-Encryption-Key"
 	DataStreamSalt      = "DataStream-Salt"
 	DataStreamOutputKey = "DataStream-Output-Encryption-Key"
-	DataStreamInputKey  = "DataStream-Input-Encryption-Key"
 )
 
 // DeriveKey expands a 32-byte HKDF-SHA512 key from the shared secret.
 func DeriveKey(shared []byte, salt, info string) ([]byte, error) {
-	key := make([]byte, 32)
-	if _, err := hkdf.Key(sha512.New, shared, []byte(salt), info, 32); err != nil {
-		return nil, err
-	}
-	return key, nil
+	return hkdf.Key(sha512.New, shared, []byte(salt), info, 32)
 }
 
 // Nonce64 builds the 12-byte AEAD nonce used everywhere in this stack:

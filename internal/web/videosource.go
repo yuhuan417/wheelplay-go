@@ -19,12 +19,20 @@ type VideoSource struct {
 	attempted  bool
 
 	consumer WebVideoConsumer
+	keyframe *cachedVideoFrame
 
 	performance *VideoPerformance
 	recovery    map[byte]func(force bool)
 
 	lastKeyframeRequest time.Time
 	consumersActive     int
+}
+
+type cachedVideoFrame struct {
+	streamType byte
+	data       []byte
+	ptsUs      uint64
+	at         time.Time
 }
 
 // WebVideoConsumer receives the current video source.
@@ -57,24 +65,38 @@ func (s *VideoSource) SetRecovery(streamType byte, fn func(force bool)) {
 // Performance exposes the video metrics.
 func (s *VideoSource) Performance() *VideoPerformance { return s.performance }
 
+// SetDisplaySize updates the size used for the next WVC1 configuration. The
+// current configuration is left alone; the next handshake re-negotiates it.
+func (s *VideoSource) SetDisplaySize(width, height int) {
+	if width <= 0 || height <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.displayWidth, s.displayHeight = width, height
+	s.mu.Unlock()
+}
+
 // Configure applies a codec configuration; identical repeats are ignored
 // (the iPhone re-sends the config when honoring forceKeyFrame).
 func (s *VideoSource) Configure(streamType byte, codec int, data []byte) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.config != nil && s.config.StreamType == streamType && s.config.Codec == codec && bytesEqual(s.config.CodecData, data) {
+		s.mu.Unlock()
 		return true
 	}
 	switch codec {
 	case 1:
 		if !ValidAvcConfig(data) {
+			s.mu.Unlock()
 			return false
 		}
 	case 2:
 		if !ValidHevcConfig(data) {
+			s.mu.Unlock()
 			return false
 		}
 	default:
+		s.mu.Unlock()
 		return false
 	}
 	s.config = &WVC1Config{
@@ -85,6 +107,13 @@ func (s *VideoSource) Configure(streamType byte, codec int, data []byte) bool {
 		CodecData:  append([]byte{}, data...),
 	}
 	s.configType = streamType
+	s.keyframe = nil
+	consumer := s.consumer
+	config := s.config
+	s.mu.Unlock()
+	if consumer != nil {
+		consumer.OnConfig(config)
+	}
 	return true
 }
 
@@ -106,16 +135,28 @@ func (s *VideoSource) Config() *WVC1Config {
 // check and attach.
 func (s *VideoSource) Attach(consumer WebVideoConsumer, expected *WVC1Config) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.config == nil {
+		s.mu.Unlock()
 		return false
 	}
 	if expected != nil && (expected.Codec != s.config.Codec || !bytesEqual(expected.CodecData, s.config.CodecData)) {
+		s.mu.Unlock()
 		return false
 	}
 	s.consumer = consumer
 	s.consumersActive++
 	s.performance.Count("attached")
+	var keyframe *cachedVideoFrame
+	if s.keyframe != nil && time.Since(s.keyframe.at) <= 2*time.Second {
+		copyOfFrame := *s.keyframe
+		copyOfFrame.data = append([]byte(nil), s.keyframe.data...)
+		keyframe = &copyOfFrame
+	}
+	s.mu.Unlock()
+	if keyframe != nil {
+		s.performance.Count("replayedKeyframes")
+		consumer.OnFrame(keyframe.streamType, keyframe.data, true, keyframe.ptsUs)
+	}
 	return true
 }
 
@@ -149,9 +190,26 @@ func (s *VideoSource) Frame(streamType byte, annexB []byte, keyframe bool, ptsUs
 	s.mu.Lock()
 	config := s.config
 	consumer := s.consumer
+	if config != nil && config.StreamType == streamType && keyframe {
+		s.keyframe = &cachedVideoFrame{
+			streamType: streamType, data: append([]byte(nil), annexB...), ptsUs: ptsUs, at: time.Now(),
+		}
+	}
 	s.mu.Unlock()
 	if config == nil || consumer == nil || config.StreamType != streamType {
+		switch {
+		case config == nil:
+			s.performance.Count("withoutConfig")
+		case consumer == nil:
+			s.performance.Count("withoutConsumer")
+		default:
+			s.performance.Count("wrongStream")
+		}
 		return
+	}
+	s.performance.Count("forwarded")
+	if keyframe {
+		s.performance.Count("keyframes")
 	}
 	consumer.OnFrame(streamType, annexB, keyframe, ptsUs)
 }
@@ -189,6 +247,7 @@ func (s *VideoSource) Stop(streamType byte) {
 	s.mu.Lock()
 	config := s.config
 	s.config = nil
+	s.keyframe = nil
 	consumer := s.consumer
 	s.mu.Unlock()
 	if config != nil && consumer != nil {

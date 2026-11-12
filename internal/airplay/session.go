@@ -13,6 +13,7 @@ import (
 
 // SessionListener mirrors AirPlaySessionListener.kt.
 type SessionListener interface {
+	OnTCPAccepted(s *Session)
 	OnSessionActive(s *Session)
 	OnSessionEnded(s *Session)
 	OnVideoFrameRendered(s *Session)
@@ -47,6 +48,8 @@ type Session struct {
 
 	mu            sync.Mutex
 	sharedSecret  []byte
+	pairSetup     *PairSetup
+	pairVerify    *PairVerify
 	controlRead   *ControlCipher
 	controlWrite  *ControlCipher
 	eventRead     *ControlCipher
@@ -174,6 +177,7 @@ func (s *Session) handle(req *Request) bool {
 	if len(req.Path) > 0 {
 		path = req.Path
 	}
+	s.logger(fmt.Sprintf("airplay rtsp: %s %s", method, path))
 	lowerPath := lower(path)
 	switch {
 	case method == "SETUP":
@@ -468,7 +472,9 @@ func (s *Session) runEventRead(conn net.Conn, reader *ControlCipher) {
 				writer := s.eventWrite
 				s.mu.Unlock()
 				if writer != nil {
+					s.sendLock.Lock()
 					_ = writer.Seal(conn, resp)
+					s.sendLock.Unlock()
 				}
 			}
 			if len(parseBuf) > 0 {
@@ -476,6 +482,7 @@ func (s *Session) runEventRead(conn net.Conn, reader *ControlCipher) {
 			}
 		}
 		if err != nil {
+			s.logger("event channel read ended: " + err.Error())
 			return
 		}
 	}
@@ -483,6 +490,11 @@ func (s *Session) runEventRead(conn net.Conn, reader *ControlCipher) {
 
 // SendEventCommand writes one encrypted event command; returns when written.
 func (s *Session) SendEventCommand(typ string, build func(d *bplist.Dict)) error {
+	// Event commands share one AEAD nonce counter and CSeq. Serialize the full
+	// write so concurrent video recovery, HID, and tunnel commands stay ordered.
+	s.sendLock.Lock()
+	defer s.sendLock.Unlock()
+
 	d := bplist.NewDict()
 	d.Set("type", typ)
 	if build != nil {
@@ -645,32 +657,73 @@ func (s *Session) handleTeardown(req *Request) {
 }
 
 func (s *Session) handlePairSetup(req *Request) {
-	setup, err := NewPairSetup(s.identity, s.pairings)
-	if err != nil {
-		s.writeResponse(req, 500, "")
-		return
+	s.mu.Lock()
+	setup := s.pairSetup
+	if setup == nil {
+		var err error
+		setup, err = NewPairSetup(s.identity, s.pairings)
+		if err != nil {
+			s.mu.Unlock()
+			s.writeResponse(req, 500, "")
+			return
+		}
+		s.pairSetup = setup
 	}
+	s.mu.Unlock()
+	state := byte(0)
+	if items, err := tlv8Decode(req.Body); err == nil && len(items[tlv8State]) == 1 {
+		state = items[tlv8State][0]
+	}
+	s.logger(fmt.Sprintf("pair-setup state %d", state))
 	out, err := setup.Handle(req.Body)
 	if err != nil {
 		s.logger("pair-setup: " + err.Error())
 		s.writeResponse(req, 500, "")
 		return
 	}
+	if values, err := tlv8Decode(out); err == nil && len(values[tlv8State]) == 1 {
+		s.logger(fmt.Sprintf("pair-setup state %d response %d authError=%t",
+			state, values[tlv8State][0], len(values[tlv8Error]) != 0))
+	}
+	if setup.Complete() {
+		s.mu.Lock()
+		if s.pairSetup == setup {
+			s.pairSetup = nil
+		}
+		s.mu.Unlock()
+	}
 	s.writeResponse(req, 200, ContentTypePairingTLV8, out)
 }
 
 // handlePairVerify returns false when the session must terminate.
 func (s *Session) handlePairVerify(req *Request) bool {
-	verify, err := NewPairVerify(s.identity, s.pairings)
-	if err != nil {
-		s.writeResponse(req, 500, "")
-		return true
+	s.mu.Lock()
+	verify := s.pairVerify
+	if verify == nil {
+		var err error
+		verify, err = NewPairVerify(s.identity, s.pairings)
+		if err != nil {
+			s.mu.Unlock()
+			s.writeResponse(req, 500, "")
+			return true
+		}
+		s.pairVerify = verify
 	}
+	s.mu.Unlock()
+	state := byte(0)
+	if items, err := tlv8Decode(req.Body); err == nil && len(items[tlv8State]) == 1 {
+		state = items[tlv8State][0]
+	}
+	s.logger(fmt.Sprintf("pair-verify state %d", state))
 	out, err := verify.Handle(req.Body)
 	if err != nil {
 		s.logger("pair-verify: " + err.Error())
 		s.writeResponse(req, 500, "")
 		return true
+	}
+	if values, err := tlv8Decode(out); err == nil && len(values[tlv8State]) == 1 {
+		s.logger(fmt.Sprintf("pair-verify state %d response %d authError=%t",
+			state, values[tlv8State][0], len(values[tlv8Error]) != 0))
 	}
 	s.writeResponse(req, 200, ContentTypePairingTLV8, out)
 	if verify.IsVerified() {
@@ -684,6 +737,9 @@ func (s *Session) handlePairVerify(req *Request) bool {
 		s.sharedSecret = append([]byte{}, verify.Shared()...)
 		s.controlRead = rc
 		s.controlWrite = wc
+		if s.pairVerify == verify {
+			s.pairVerify = nil
+		}
 		s.mu.Unlock()
 		s.logger("pair-verify complete; control channel encrypted")
 	}
@@ -708,7 +764,7 @@ func (s *Session) handleInfo(req *Request) {
 			}
 		}
 	}
-	out, err := BuildInfoPlist(s.cfg, s.cfg.Microphone)
+	out, err := BuildInfoPlist(s.cfg)
 	if err != nil {
 		s.writeResponse(req, 500, "")
 		return
@@ -790,6 +846,7 @@ func (s *Session) IsClosed() bool {
 
 // ListenerAdapter lets embedders implement only part of SessionListener.
 type ListenerAdapter struct {
+	OnTCPAcceptedFn    func(s *Session)
 	OnSessionActiveFn  func(s *Session)
 	OnSessionEndedFn   func(s *Session)
 	OnVideoFrameFn     func(s *Session)
@@ -798,6 +855,13 @@ type ListenerAdapter struct {
 	OnHostUiFn         func(s *Session)
 	OnCommandFn        func(s *Session, typ string, params *bplist.Dict)
 	OnDebugLogFn       func(message string)
+}
+
+// OnTCPAccepted implements SessionListener.
+func (a *ListenerAdapter) OnTCPAccepted(s *Session) {
+	if a.OnTCPAcceptedFn != nil {
+		a.OnTCPAcceptedFn(s)
+	}
 }
 
 // OnSessionActive implements SessionListener.

@@ -80,6 +80,7 @@ const (
 	CtrlStatus controlKey = iota
 	CtrlPhoneConnect
 	CtrlInputUnavailable
+	CtrlInputReady
 	CtrlHostUI
 	CtrlBusy
 	CtrlWebCodecsConfig // binary control priority

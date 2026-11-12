@@ -85,35 +85,44 @@ func runWithTimeout(cmd *exec.Cmd, timeout time.Duration) (string, error) {
 	}
 }
 
-// RootSession owns one long-lived routing transaction (RootHttpRouting
-// session): the shell script installs rules and blocks on stdin; closing the
-// session writes "stop" and relies on the EXIT trap to revert.
-type RootSession struct {
-	runner RootRunner
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stderr *bufio.Reader
+// errCleanupUnconfirmed prevents replacing routes when rollback was not confirmed.
+var errCleanupUnconfirmed = errors.New("root 路由清理未确认，请检查规则或重启设备")
 
-	applied    int
+// RootSession owns a long-lived routing transaction. Closing stdin makes the
+// shell roll back its installed rules before the process exits.
+type RootSession struct {
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
 	ready      chan struct{}
-	cleanSeen  chan struct{}
+	done       chan struct{}
+	mu         sync.Mutex
+	applied    int
+	cleanSeen  bool
 	failure    string
 	closeOnce  sync.Once
-	lastStderr []string
+	closeErr   error
+	lastOutput []string
 }
 
-// StartPlan launches the transaction and waits for WHEELPLAY_HTTP_ROUTING_READY.
+// StartPlan launches the transaction and waits for the READY marker.
 func StartPlan(runner RootRunner, plan *Plan, readyTimeout time.Duration) (*RootSession, error) {
+	if !runner.Available() {
+		return nil, errors.New("请先请求 Root 权限")
+	}
 	script, err := plan.Script()
 	if err != nil {
 		return nil, err
 	}
-	cmd := rootCommandFor(script)
-	cmd.StderrPipe()
+	return startRootSession(rootCommandFor(script), readyTimeout)
+}
+
+func startRootSession(cmd *exec.Cmd, readyTimeout time.Duration) (*RootSession, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
+	// Progress, failures and lifecycle markers must all reach the read loop.
+	cmd.Stderr = cmd.Stdout
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -121,25 +130,31 @@ func StartPlan(runner RootRunner, plan *Plan, readyTimeout time.Duration) (*Root
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("root 路由启动失败: %w", err)
 	}
-	s := &RootSession{
-		runner: runner,
-		cmd:    cmd,
-		stdin:  stdin,
-		stderr: bufio.NewReader(io.MultiReader(stdout, errorDrain{})),
-		ready:  make(chan struct{}),
-	}
-	// The script writes progress to stdout; markers on stdout.
-	go s.readLoop(stdout)
+	s := &RootSession{cmd: cmd, stdin: stdin, ready: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		s.readLoop(stdout)
+		_ = cmd.Wait()
+		close(s.done)
+	}()
+	timer := time.NewTimer(readyTimeout)
+	defer timer.Stop()
 	select {
 	case <-s.ready:
 		return s, nil
-	case <-time.After(readyTimeout):
-		_ = s.Close()
-		if strings.Contains(s.failure, "Root authorization required") {
-			return nil, errors.New("请先请求 Root 权限")
-		}
-		return nil, fmt.Errorf("Root 路由启动失败: %s", s.failure)
+	case <-s.done:
+	case <-timer.C:
 	}
+	cleanupErr := s.Close()
+	s.mu.Lock()
+	detail := s.failure
+	if detail == "" {
+		detail = strings.Join(s.lastOutput, "\n")
+	}
+	s.mu.Unlock()
+	if detail == "" {
+		detail = "等待路由就绪超时或进程提前退出"
+	}
+	return nil, errors.Join(fmt.Errorf("Root 路由启动失败: %s", detail), cleanupErr)
 }
 
 func rootCommandFor(script string) *exec.Cmd {
@@ -152,18 +167,15 @@ func rootCommandFor(script string) *exec.Cmd {
 	return exec.Command("su", "-c", script)
 }
 
-type errorDrain struct{}
-
-func (errorDrain) Read([]byte) (int, error) { return 0, io.EOF }
-
 func (s *RootSession) readLoop(r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 4096), 8192)
 	for scanner.Scan() {
 		line := scanner.Text()
-		s.lastStderr = append(s.lastStderr, line)
-		if len(s.lastStderr) > 200 {
-			s.lastStderr = s.lastStderr[1:]
+		s.mu.Lock()
+		s.lastOutput = append(s.lastOutput, line)
+		if len(s.lastOutput) > 200 {
+			s.lastOutput = s.lastOutput[1:]
 		}
 		switch {
 		case strings.HasPrefix(line, "WHEELPLAY_ROOT_FAILED "):
@@ -171,58 +183,68 @@ func (s *RootSession) readLoop(r io.Reader) {
 				s.failure = strings.TrimPrefix(line, "WHEELPLAY_ROOT_FAILED ")
 			}
 		case line == "WHEELPLAY_HTTP_ROUTING_READY":
-			close(s.ready)
-		case line == "WHEELPLAY_HTTP_ROUTING_CLEAN":
 			select {
-			case <-s.cleanSeen:
+			case <-s.ready:
 			default:
-				close(s.cleanSeen)
+				close(s.ready)
 			}
+		case line == "WHEELPLAY_HTTP_ROUTING_CLEAN":
+			s.cleanSeen = true
 		case strings.HasPrefix(line, "WHEELPLAY_ROOT_STEP "):
 			s.applied++
 		}
+		s.mu.Unlock()
+	}
+}
+
+// Running reports whether the routing shell is still alive.
+func (s *RootSession) Running() bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
 	}
 }
 
 // CleanConfirmed reports whether the rollback completed.
 func (s *RootSession) CleanConfirmed() bool {
-	select {
-	case <-s.cleanSeen:
-		return true
-	default:
-		return false
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cleanSeen
 }
 
-// AppliedSteps returns how many install steps succeeded.
-func (s *RootSession) AppliedSteps() int { return s.applied }
+// AppliedSteps returns the number of successful install steps.
+func (s *RootSession) AppliedSteps() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.applied
+}
 
-// Close ends the transaction: write stop, wait, then kill.
+// Close ends the transaction and requires an explicit rollback confirmation.
 func (s *RootSession) Close() error {
-	var closeErr error
 	s.closeOnce.Do(func() {
-		if s.stdin != nil {
-			_, _ = s.stdin.Write([]byte("stop\n"))
-			_ = s.stdin.Close()
-		}
-		done := make(chan struct{})
-		go func() { _ = s.cmd.Wait(); close(done) }()
+		_, _ = s.stdin.Write([]byte("stop\n"))
+		_ = s.stdin.Close()
 		select {
-		case <-done:
+		case <-s.done:
 		case <-time.After(5 * time.Second):
 			_ = s.cmd.Process.Kill()
 			select {
-			case <-done:
+			case <-s.done:
 			case <-time.After(2 * time.Second):
-				closeErr = errors.New("root 路由清理失败：进程未退出，请检查规则或重启设备")
 			}
 		}
+		if !s.CleanConfirmed() {
+			s.closeErr = errCleanupUnconfirmed
+		}
 	})
-	return closeErr
+	return s.closeErr
 }
 
 // Diagnostics returns the captured shell output tail.
 func (s *RootSession) Diagnostics() []string {
-	out := append([]string{}, s.lastStderr...)
-	return out
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string{}, s.lastOutput...)
 }

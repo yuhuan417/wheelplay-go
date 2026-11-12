@@ -1,14 +1,12 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
 	"wheelplay-go/internal/config"
 	"wheelplay-go/internal/controller"
 	"wheelplay-go/internal/domain"
-	"wheelplay-go/internal/radio"
 	"wheelplay-go/internal/topology"
 	"wheelplay-go/internal/web"
 )
@@ -16,10 +14,7 @@ import (
 // setupTopology wires the pure-AP topology: the Wi-Fi radio stays in AP mode,
 // the hotspot identity handed to the iPhone comes from hostapd.conf, and the
 // certificate renewal rides on Bluetooth PAN tethered to the iPhone.
-func setupTopology(cfg *config.Config, power *radio.Power, manager *domain.Manager, ctrl *controller.Controller, session *web.Session, logger func(string, ...any)) *topology.RenewScheduler {
-	// Boot: make sure the AP is up.
-	power.EnsureHotspot()
-
+func setupTopology(cfg *config.Config, manager *domain.Manager, ctrl *controller.Controller, session *web.Session, logger func(string, ...any)) *topology.RenewScheduler {
 	if !cfg.BtTetherEnabled {
 		return nil
 	}
@@ -38,13 +33,4 @@ func setupTopology(cfg *config.Config, power *radio.Power, manager *domain.Manag
 	)
 	go scheduler.Run()
 	return scheduler
-}
-
-// hotspotIdentityFromConfig reads the AP identity for the CarPlay handshake.
-func hotspotIdentityFromConfig(cfg *config.Config) (topology.APIdentity, error) {
-	id, err := topology.ReadHostapdIdentity(cfg.HostapdConf)
-	if err != nil {
-		return topology.APIdentity{}, fmt.Errorf("hostapd 配置不可读: %w", err)
-	}
-	return id, nil
 }

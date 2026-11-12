@@ -26,13 +26,14 @@ type TunnelBridge struct {
 	tunnel *IapTunnel
 	send   func(data []byte) error
 
-	mu       sync.Mutex
-	inbound  [][]byte
-	failed   error
-	closed   bool
-	waiters  chan struct{}
-	pending  int
-	closedCh chan struct{}
+	mu        sync.Mutex
+	closeOnce sync.Once
+	inbound   [][]byte
+	failed    error
+	closed    bool
+	waiters   chan struct{}
+	pending   int
+	closedCh  chan struct{}
 }
 
 // NewTunnelBridge wires the inbound tunnel to an outbound send callback.
@@ -55,10 +56,13 @@ func (b *TunnelBridge) Ingest(data []byte) error {
 	}
 	b.pending += len(data)
 	if b.pending > bridgeMaxPendingBytes {
-		b.failed = errors.New("iap tunnel pending buffer overflow")
+		err := errors.New("iap tunnel pending buffer overflow")
+		b.failed = err
+		b.closed = true
 		b.mu.Unlock()
-		close(b.closedCh)
-		return b.failed
+		b.closeOnce.Do(func() { close(b.closedCh) })
+		b.wake()
+		return err
 	}
 	chunk := append([]byte{}, data...)
 	b.inbound = append(b.inbound, chunk)
@@ -152,7 +156,7 @@ func (b *TunnelBridge) MarkFailed(err error) {
 	b.closed = true
 	b.mu.Unlock()
 	if !alreadyClosed {
-		close(b.closedCh)
+		b.closeOnce.Do(func() { close(b.closedCh) })
 	}
 	b.wake()
 }

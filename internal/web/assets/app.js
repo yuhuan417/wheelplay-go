@@ -60,7 +60,7 @@ export function createControlOutbox(socket, {
           else if (touches.length < 64) touches.push({ kind, json });
           else { fail(); return false; }
         } else if (['webcodecs-start', 'webcodecs-ready', 'webcodecs-keyframe',
-          'webcodecs-fallback', 'webcodecs-unsupported', 'phone-connect'].includes(data.type)) {
+          'webcodecs-fallback', 'webcodecs-unsupported', 'webcodecs-report', 'audio-report', 'phone-connect'].includes(data.type)) {
           if (signals.length >= 8 || json.length > 32768) { fail(); return false; }
           signals.push(json);
         } else return false;
@@ -176,7 +176,7 @@ export function createWebCodecsReceiver(canvas, {
   let generation = 0, ready = false, needKeyframe = true, failed = false;
   let codec = 'H264', width = 0, height = 0, context = null;
   let lastTimestamp = 0, lastPaintAt = 0, watchdog = null;
-  let lastCodecString = '', lastDescriptionBytes = 0, lastPtsUs = 0, lastFrameBytes = 0;
+  let lastCodecString = '', lastDescriptionBytes = 0, lastPtsUs = 0, lastFrameBytes = 0, lastReportAt = 0;
   const probes = [];
   const stats = { configs: 0, frames: 0, keyframes: 0, deltas: 0, dropped: 0, decoded: 0, errors: 0 };
 
@@ -268,6 +268,7 @@ export function createWebCodecsReceiver(canvas, {
     const token = ++generation;
     closeDecoder(); stopWatchdog();
     failed = false; ready = false; needKeyframe = true;
+    lastReportAt = 0;
     codec = message.codec; width = message.width || 0; height = message.height || 0;
     usesDescription = false;
     stats.configs += 1; probes.length = 0; lastCodecString = ''; lastDescriptionBytes = 0;
@@ -319,6 +320,16 @@ export function createWebCodecsReceiver(canvas, {
     if (failed || !configured || !decoder) return;
     stats.frames += 1;
     if (message.keyframe) stats.keyframes += 1; else stats.deltas += 1;
+    const reportAt = now();
+    if (reportAt - lastReportAt >= 5000) {
+      lastReportAt = reportAt;
+      send({ type: 'webcodecs-report', detail: {
+        codec, codecString: lastCodecString, configured, decoderState: decoder.state,
+        decodeQueueSize: decoder.decodeQueueSize, width, height, stats: { ...stats },
+        lastPtsUs: message.ptsUs, lastFrameBytes: message.data.length,
+        lastPaintAgoMs: lastPaintAt ? Math.max(0, Math.round(reportAt - lastPaintAt)) : null,
+      } });
+    }
     if (needKeyframe && !message.keyframe) { stats.dropped += 1; return; }
     if (message.keyframe) needKeyframe = false;
     const data = usesDescription ? annexBToAvcc(message.data) : message.data;
@@ -379,6 +390,18 @@ if (typeof document !== 'undefined') {
   const wcCanvas = $('wc-canvas');
   const display = $('display');
   const touchSurface = $('touch-surface');
+  const audioOutputPreference = 'wheelplay.audioOutputMode';
+  const audioOutputRadios = [...document.querySelectorAll('input[name="audio-output-mode"]')];
+  let audioOutputMode = 'browser';
+  try {
+    if (window.localStorage.getItem(audioOutputPreference) === 'bluetooth') audioOutputMode = 'bluetooth';
+  } catch (_) {}
+  for (const radio of audioOutputRadios) radio.checked = radio.value === audioOutputMode;
+  function updateAudioOutputNote() {
+    $('audio-output-note').textContent = audioOutputMode === 'bluetooth'
+      ? '请在 iPhone 的音频输出中选择已配对的车机蓝牙设备。'
+      : 'CarPlay 音频由此浏览器播放。';
+  }
   // Read-only diagnostic snapshots; counters never include video payloads.
   const performanceStats = { source: null, transport: null };
   Object.defineProperty(window, 'wheelplayStats', { configurable: true, get: () => JSON.parse(JSON.stringify(performanceStats)) });
@@ -390,7 +413,7 @@ if (typeof document !== 'undefined') {
   let socket = null, stopped = true, retry = null, attempts = 0;
   let width = 1280, height = 720, live = false, lastFrame = 0, lastStatus = 0;
   let heartbeat = null, moveRaf = null, moveDirty = false, moveGeneration = 0, outbox = null;
-  let launchPresentation = null;
+  let lastAudioReport = 0;
   let viewportReportTimer = null, lastViewportSignature = '';
   const hideToolbarOption = $('hide-toolbar');
   const hideToolbarPreference = 'wheelplay.hideToolbar';
@@ -410,6 +433,15 @@ if (typeof document !== 'undefined') {
       $('audio-message').textContent = error;
       $('audio-message').hidden = !error || !paired;
     },
+  });
+  browserAudio.setOutputMode(audioOutputMode);
+  updateAudioOutputNote();
+  for (const radio of audioOutputRadios) radio.addEventListener('change', () => {
+    if (!radio.checked) return;
+    audioOutputMode = radio.value === 'bluetooth' ? 'bluetooth' : 'browser';
+    try { window.localStorage.setItem(audioOutputPreference, audioOutputMode); } catch (_) {}
+    browserAudio.setOutputMode(audioOutputMode);
+    updateAudioOutputNote();
   });
   document.addEventListener('pointerdown', () => browserAudio.unlock(), { capture: true });
   $('secure-setup').addEventListener('toggle', async () => {
@@ -497,7 +529,7 @@ if (typeof document !== 'undefined') {
     touchSurface.classList.toggle('stale', !value);
     waitingElement.hidden = value;
     if (!display.hidden) {
-      $('topbar').hidden = Boolean(launchPresentation?.immersive) || (value && hideToolbarOption.checked);
+      $('topbar').hidden = value && hideToolbarOption.checked;
     }
     if (!value && pointers.size) release();
   }
@@ -547,29 +579,7 @@ if (typeof document !== 'undefined') {
     wcCanvas.hidden = true;
     performanceStats.source = performanceStats.transport = null;
   }
-  function exitLaunchFullscreen() {
-    try { Promise.resolve(document.exitFullscreen()).catch(() => {}); } catch (_) {}
-  }
-  function prepareLaunchPresentation() {
-    const presentation = { immersive: $('fullscreen-on-start').checked, ownsFullscreen: false, cancelled: false };
-    launchPresentation = presentation;
-    if (!presentation.immersive || document.fullscreenElement || !document.documentElement?.requestFullscreen) return;
-    presentation.ownsFullscreen = true;
-    try {
-      // Keep the request in the submit gesture, before WebSocket setup.
-      Promise.resolve(document.documentElement.requestFullscreen()).then(() => {
-        if (presentation.cancelled && !launchPresentation?.immersive && document.fullscreenElement) exitLaunchFullscreen();
-      }).catch(() => { presentation.ownsFullscreen = false; });
-    } catch (_) { presentation.ownsFullscreen = false; }
-  }
-  function restoreLaunchPresentation() {
-    if (!launchPresentation) return;
-    launchPresentation.cancelled = true;
-    launchPresentation.immersive = false;
-    if (launchPresentation.ownsFullscreen && document.fullscreenElement) exitLaunchFullscreen();
-  }
   function disconnect() {
-    restoreLaunchPresentation();
     stopped = true; release();
     if (outbox) { outbox.close(); outbox = null; }
     clearTimeout(retry); clearInterval(heartbeat);
@@ -577,6 +587,7 @@ if (typeof document !== 'undefined') {
     cleanupVideoTransports(); setLive(false);
     browserAudio.close(); $('audio-message').hidden = true;
     $('topbar').hidden = false; $('pairing').hidden = false; $('display').hidden = true;
+    audioOutputRadios.forEach(radio => { radio.disabled = false; });
     invalidateDisplayRect();
     $('disconnect').hidden = true; $('connect').disabled = false;
     $('status').textContent = '已断开';
@@ -624,7 +635,8 @@ if (typeof document !== 'undefined') {
       $('phone-connect').disabled = false;
       $('phone-connect-message').textContent = '请保持 Android 上的 WheelPlay 在前台；点击连接 iPhone，按提示完成授权。';
       $('pairing').hidden = true; $('display').hidden = false; $('disconnect').hidden = false;
-      $('topbar').hidden = hideToolbarOption.checked || Boolean(launchPresentation?.immersive);
+      audioOutputRadios.forEach(radio => { radio.disabled = true; });
+      $('topbar').hidden = false;
       lastViewportSignature = '';
       scheduleViewportReport();
       $('status').textContent = '已连接 · 等待画面';
@@ -633,6 +645,10 @@ if (typeof document !== 'undefined') {
       heartbeat = setInterval(() => {
         if (Date.now() - lastStatus > 6000) { ws.close(); return; }
         send({ type: 'ping' });
+        if (Date.now() - lastAudioReport >= 5000) {
+          lastAudioReport = Date.now();
+          send({ type: 'audio-report', detail: browserAudio.stats() });
+        }
         if (pointers.size) send({ type: 'touch', contacts: contacts() }, 'move');
       }, 400);
     };
@@ -697,7 +713,7 @@ if (typeof document !== 'undefined') {
             Date.now() - lastFrame < 3000 && webCodecsError === null;
           setLive(Boolean(data.streaming || recentWebCodecsFrame));
           if (!live && !data.streaming) {
-            $('topbar').hidden = Boolean(launchPresentation?.immersive);
+            $('topbar').hidden = false;
           }
           const transport = webCodecsError
             ? 'WebCodecs 失败'
@@ -707,6 +723,9 @@ if (typeof document !== 'undefined') {
           setStatus(live ? `${transport} · 触控已连接` : '已连接 · 等待 iPhone 画面');
         }
         if (data.type === 'input-unavailable') setStatus('等待 iPhone 触控通道就绪');
+        if (data.type === 'input-ready' && statusElement.textContent === '等待 iPhone 触控通道就绪') {
+          setStatus(live ? '触控已连接' : '已连接 · 等待 iPhone 画面');
+        }
         return;
       }
       if (browserAudio.receive(event.data)) return;
@@ -735,7 +754,7 @@ if (typeof document !== 'undefined') {
   }
   $('connect-form').addEventListener('submit', event => {
     event.preventDefault();
-    prepareLaunchPresentation();
+    void browserAudio.preparePlayback();
     $('connect').disabled = true; $('message').textContent = '';
     stopped = false; attempts = 0; connect();
   });
@@ -748,22 +767,6 @@ if (typeof document !== 'undefined') {
     $('phone-connect-message').textContent = '正在请求连接 iPhone…';
   });
   $('disconnect').addEventListener('click', () => disconnect());
-  $('fullscreen').addEventListener('click', async () => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else if (document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen();
-      else $('status').textContent = '此浏览器不支持全屏';
-    } catch (_) { $('status').textContent = '请通过浏览器菜单切换全屏'; }
-  });
-  document.addEventListener('fullscreenchange', () => {
-    $('fullscreen').textContent = document.fullscreenElement ? '退出全屏' : '全屏';
-    if (!document.fullscreenElement && launchPresentation?.immersive) {
-      launchPresentation.immersive = false;
-      launchPresentation.ownsFullscreen = false;
-      $('topbar').hidden = false;
-    }
-    scheduleViewportReport();
-  });
   // A separate layer prevents Android Chrome's native video gestures cancelling drags.
   for (const surface of [wcCanvas, touchSurface]) {
   surface.addEventListener('contextmenu', event => event.preventDefault());

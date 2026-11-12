@@ -3,6 +3,7 @@ package airplay
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 )
 
 // HID report encoding (AirPlayHid.kt). Touch reports are 2 fixed slots of
@@ -30,6 +31,9 @@ func TouchReport(contacts []Contact, width, height int) ([]byte, error) {
 		return nil, fmt.Errorf("hid: at most %d contacts", touchContacts)
 	}
 	report := make([]byte, touchContacts*bytesPerFinger)
+	for id := 0; id < touchContacts; id++ {
+		report[id*bytesPerFinger] = byte(id)
+	}
 	for _, c := range contacts {
 		if c.ID < 0 || c.ID >= touchContacts {
 			return nil, fmt.Errorf("hid: contact id %d out of range", c.ID)
@@ -39,8 +43,8 @@ func TouchReport(contacts []Contact, width, height int) ([]byte, error) {
 		if c.Down {
 			report[off+1] = 0x01
 		}
-		x := clampCoord(c.X) * float64(width)
-		y := clampCoord(c.Y) * float64(height)
+		x := math.Round(clampCoord(c.X) * float64(width))
+		y := math.Round(clampCoord(c.Y) * float64(height))
 		binary.LittleEndian.PutUint16(report[off+2:], uint16(x))
 		binary.LittleEndian.PutUint16(report[off+4:], uint16(y))
 	}
@@ -118,29 +122,30 @@ func MultitouchDescriptor(xMax, yMax int) []byte {
 	var fingers []byte
 	for i := 0; i < touchContacts; i++ {
 		fingers = append(fingers,
+			0x05, 0x0D, // usage page digitizers
+			0x09, 0x22, // usage finger
 			0xA1, 0x02, // collection logical
 			0x09, 0x38, // usage tip pressure
-			0x15, 0x00, // logical min 0
-			0x25, 0x7F, // logical max 127
 			0x75, 0x08, // report size 8
 			0x95, 0x01, // report count 1
 			0x81, 0x02, // input data, value, absolute
-			0x09, 0x33, // usage tip switch (in range)
+			0x15, 0x00, // logical min 0
+			0x25, 0x01, // logical max 1
+			0x09, 0x33, // usage tip switch
 			0x75, 0x01, // report size 1
 			0x95, 0x01, // report count 1
-			0x25, 0x01, // logical max 1
 			0x81, 0x02, // input
 			0x75, 0x07, // report size 7 (padding)
 			0x95, 0x01,
 			0x81, 0x03, // input const
+			0x05, 0x01, // usage page generic desktop
+			0x26, byte(xMax), byte(xMax>>8), // logical max 16-bit LE
 			0x09, 0x30, // usage X
 			0x75, 0x10, // report size 16
 			0x95, 0x01,
-			0x15, 0x00,
-			0x26, byte(xMax), byte(xMax>>8), // logical max 16-bit LE
 			0x81, 0x02,
+			0x26, byte(yMax), byte(yMax>>8), // logical max 16-bit LE
 			0x09, 0x31, // usage Y
-			0x26, byte(yMax), byte(yMax>>8),
 			0x81, 0x02,
 			0xC0, // end collection
 		)

@@ -1,0 +1,17 @@
+{
+  "httpPort": 8080,
+  "httpsPort": 8443,
+  "httpsEnabled": true,
+  "btTetherEnabled": false,
+  "hostapdConf": "/etc/hostapd/hostapd.conf",
+  "renewalWindowHours": 12,
+  "renewOnlyIdle": false,
+  "ownDomain": {
+    "enabled": false,
+    "zone": "example.com",
+    "record": "car",
+    "secretId": "",
+    "secretKey": "",
+    "email": ""
+  }
+}

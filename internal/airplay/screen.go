@@ -3,6 +3,7 @@ package airplay
 import (
 	"crypto/cipher"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 
@@ -98,6 +99,7 @@ func (s *ScreenStream) Serve() {
 		bodySize := int(int32(binary.LittleEndian.Uint32(header[0:4])))
 		opcode := header[4]
 		if bodySize < 0 || bodySize > screenMaxBody {
+			serveErr = fmt.Errorf("screen stream: invalid body size %d for opcode %d", bodySize, opcode)
 			return
 		}
 		body := make([]byte, bodySize)
@@ -119,6 +121,7 @@ func (s *ScreenStream) Serve() {
 			plaintext, err := s.aead.Open(nil, Nonce64(s.counter), body, header)
 			s.counter++
 			if err != nil {
+				serveErr = fmt.Errorf("screen stream: decrypt video frame %d: %w", s.counter-1, err)
 				return
 			}
 			annexB := LengthPrefixedToAnnexB(plaintext)
@@ -165,7 +168,8 @@ func detectVideoConfig(body []byte) (VideoCodec, []byte, bool) {
 			return CodecH264, append([]byte{}, body...), true
 		}
 	}
-	return 0, nil, false
+	// Android treats an unrecognized VideoConfig as HEVC and forwards the body.
+	return CodecH265, append([]byte{}, body...), true
 }
 
 // LengthPrefixedToAnnexB rewrites 4-byte NAL length prefixes to 00 00 00 01

@@ -1,11 +1,15 @@
 # /etc/systemd/system/wheelplay-go.service
 [Unit]
 Description=WheelPlay wireless CarPlay receiver (Go)
-After=network.target hostapd.service dnsmasq.service bluetooth.service
-Wants=hostapd.service dnsmasq.service bluetooth.service
+After=network.target dnsmasq.service bluetooth.service wheelplay-rfcomm.service
+Wants=dnsmasq.service bluetooth.service wheelplay-rfcomm.service
 
 [Service]
-ExecStart=/usr/local/bin/wheelplay-go --data /var/lib/wheelplay
+# 站点相关参数放这里，例如：
+# WHEELPLAY_GO_ARGS=--bt-address AA:BB:CC:DD:EE:FF --name WheelPlay
+EnvironmentFile=-/etc/default/wheelplay-go
+Environment=WHEELPLAY_GO_ARGS=
+ExecStart=/usr/local/bin/wheelplay-go $WHEELPLAY_GO_ARGS --data /var/lib/wheelplay
 Restart=on-failure
 RestartSec=3
 # AP 需要的权限

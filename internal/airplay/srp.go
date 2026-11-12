@@ -103,7 +103,8 @@ func (s *SrpServer) Verify(aBytes, m1 []byte) ([]byte, []byte, error) {
 	if new(big.Int).Mod(A, srpN).Sign() == 0 {
 		return nil, nil, errors.New("srp: A mod N == 0")
 	}
-	uh := sha512.Sum512(append(pad384Bytes(aBytes), pad384(s.B)...))
+	aPadded := pad384(A)
+	uh := sha512.Sum512(append(aPadded, pad384(s.B)...))
 	u := new(big.Int).SetBytes(uh[:])
 	v := new(big.Int).Exp(srpG, srpX(s.salt), srpN)
 	vu := new(big.Int).Exp(v, u, srpN)
@@ -114,8 +115,8 @@ func (s *SrpServer) Verify(aBytes, m1 []byte) ([]byte, []byte, error) {
 	sessionKey := sha512.Sum512(s.S.Bytes())
 	k := sessionKey[:]
 
-	hn := sha512.Sum512(pad384(srpN))
-	hg := sha512.Sum512(pad384(srpG))
+	hn := sha512.Sum512(srpN.Bytes())
+	hg := sha512.Sum512(srpG.Bytes())
 	hi := sha512.Sum512([]byte(srpUsername))
 	xor := make([]byte, sha512.Size)
 	for i := range xor {
@@ -125,7 +126,7 @@ func (s *SrpServer) Verify(aBytes, m1 []byte) ([]byte, []byte, error) {
 	expect.Write(xor)
 	expect.Write(hi[:])
 	expect.Write(s.salt)
-	expect.Write(pad384Bytes(aBytes))
+	expect.Write(aPadded)
 	expect.Write(pad384(s.B))
 	expect.Write(k)
 	m1h := sha512.Sum512(expect.Bytes())
@@ -133,7 +134,7 @@ func (s *SrpServer) Verify(aBytes, m1 []byte) ([]byte, []byte, error) {
 		return nil, nil, errors.New("srp: client proof mismatch")
 	}
 	var m2Input bytes.Buffer
-	m2Input.Write(pad384Bytes(aBytes))
+	m2Input.Write(aPadded)
 	m2Input.Write(m1)
 	m2Input.Write(k)
 	m2 := sha512.Sum512(m2Input.Bytes())

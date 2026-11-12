@@ -1,0 +1,25 @@
+# /etc/systemd/system/wheelplay-rfcomm.service
+#
+# 把 /dev/rfcomm0 绑定到已配对 iPhone 的 iAP2 服务通道。`rfcomm bind` 只创建
+# 设备节点，真正的 RFCOMM 连接在 wheelplay-go 打开设备时建立，因此手机不在
+# 附近时本单元也能正常启动。
+#
+# 站点参数放 /etc/default/wheelplay-go：
+#   BT_MAC=AA:BB:CC:DD:EE:FF
+#   BT_CHANNEL=1        # sdptool browse <MAC> 里 iAP2 服务的 channel
+[Unit]
+Description=Bind /dev/rfcomm0 to the paired iPhone (iAP2 / CarPlay)
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/wheelplay-go
+Environment=BT_CHANNEL=1
+ExecStart=/usr/bin/rfcomm bind 0 ${BT_MAC} ${BT_CHANNEL}
+ExecStartPost=/usr/bin/stty -F /dev/rfcomm0 raw -echo -ixon -ixoff
+ExecStop=/usr/bin/rfcomm release 0
+
+[Install]
+WantedBy=multi-user.target

@@ -5,11 +5,14 @@
 package controller
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/pion/opus"
 	"wheelplay-go/internal/airplay"
 	"wheelplay-go/internal/web"
 )
@@ -21,12 +24,17 @@ type Sink struct {
 
 	mu          sync.Mutex
 	audioStates map[int]*audioDecodeState
+	videoCodecs map[int]int
 }
 
 type audioDecodeState struct {
 	format  airplay.AudioFormat
 	decoder *FfmpegDecoder
+	opus    *opus.Decoder
+	opusBuf []int16
 	media   bool
+	packets atomic.Uint64
+	errors  atomic.Uint64
 }
 
 // NewSink builds the sink.
@@ -34,22 +42,42 @@ func NewSink(session *web.Session) *Sink {
 	return &Sink{
 		session:     session,
 		audioStates: make(map[int]*audioDecodeState),
+		videoCodecs: make(map[int]int),
 	}
 }
 
 // OnVideoCodec records the negotiated codec (the config carries the details).
-func (s *Sink) OnVideoCodec(streamType int, codec airplay.VideoCodec) {}
+func (s *Sink) OnVideoCodec(streamType int, codec airplay.VideoCodec) {
+	s.mu.Lock()
+	s.videoCodecs[streamType] = int(codec)
+	s.mu.Unlock()
+}
 
 // OnVideoConfig publishes the codec configuration to the web video source.
 func (s *Sink) OnVideoConfig(streamType int, codecData []byte) {
 	src := s.session.Video()
-	codec := 1
-	if !validAvcC(codecData) {
-		codec = 2
+	s.mu.Lock()
+	codec := s.videoCodecs[streamType]
+	s.mu.Unlock()
+	if codec == 0 {
+		codec = 1
+		if !validAvcC(codecData) {
+			codec = 2
+		}
 	}
 	if src.Configure(byte(streamType), codec, codecData) {
+		fmt.Printf("airplay video config accepted type=%d codec=%s bytes=%d\n", streamType, videoCodecLabel(codec), len(codecData))
 		s.session.SetVideoActive(true)
+	} else {
+		fmt.Printf("airplay video config rejected type=%d codec=%s bytes=%d\n", streamType, videoCodecLabel(codec), len(codecData))
 	}
+}
+
+func videoCodecLabel(codec int) string {
+	if codec == 2 {
+		return "H.265"
+	}
+	return "H.264"
 }
 
 // OnVideoFrame forwards one frame into the web pipeline.
@@ -70,6 +98,8 @@ func (s *Sink) OnAudioStarted(streamType int, format airplay.AudioFormat, firstS
 		media:  format.AudioType == "media" || (format.AudioType == "" && streamType == airplay.StreamAudioHQ),
 	}
 	s.mu.Unlock()
+	fmt.Printf("audio stream ready type=%d codec=%s rate=%d channels=%d first-sample=%d\n",
+		streamType, audioFormatLabel(format), format.SampleRate, format.Channels, firstSample)
 }
 
 // OnAudioRtp decodes one RTP packet and forwards PCM to the browser.
@@ -82,7 +112,18 @@ func (s *Sink) OnAudioRtp(streamType int, format airplay.AudioFormat, packet []b
 	}
 	payload := packet[airplay.RTPHeaderLen:]
 	pcm, rate, channels, err := decodeAudio(state, format, payload)
-	if err != nil || len(pcm) == 0 {
+	count := state.packets.Add(1)
+	if err != nil {
+		failures := state.errors.Add(1)
+		if failures == 1 || failures%100 == 0 {
+			fmt.Printf("audio decode failed type=%d count=%d codec=%s: %v\n", streamType, failures, audioFormatLabel(format), err)
+		}
+		return
+	}
+	if len(pcm) == 0 {
+		if count == 1 || count%500 == 0 {
+			fmt.Printf("audio decode produced no PCM type=%d packets=%d codec=%s\n", streamType, count, audioFormatLabel(format))
+		}
 		return
 	}
 	bridge := s.session.Audio()
@@ -92,6 +133,20 @@ func (s *Sink) OnAudioRtp(streamType int, format airplay.AudioFormat, packet []b
 	}
 	if sender := s.session.CurrentSender(); sender != nil {
 		sender.Audio(out, bridge.AtomicSequence())
+	}
+	if count == 1 || count%500 == 0 {
+		fmt.Printf("audio forwarded type=%d packets=%d pcm=%dB rate=%d channels=%d\n", streamType, count, len(pcm), rate, channels)
+	}
+}
+
+func audioFormatLabel(format airplay.AudioFormat) string {
+	switch {
+	case format.IsAac:
+		return "AAC"
+	case format.IsOpus:
+		return "Opus"
+	default:
+		return "LPCM"
 	}
 }
 
@@ -110,12 +165,6 @@ func (s *Sink) OnAudioStopped(streamType int) {
 		}
 	}
 }
-
-// OnMicrophoneStarted starts the browser mic uplink when negotiated.
-func (s *Sink) OnMicrophoneStarted(streamType int) {}
-
-// OnMicrophoneStopped stops the browser mic uplink.
-func (s *Sink) OnMicrophoneStopped(streamType int) {}
 
 // decodeAudio turns one RTP payload into little-endian PCM for the browser.
 // LPCM arrives big-endian (the mic packetizer swaps LE→BE on the wire); AAC
@@ -137,8 +186,30 @@ func decodeAudio(state *audioDecodeState, format airplay.AudioFormat, payload []
 		adts := airplay.AdtsFrame(au, format.SampleRate, format.Channels)
 		return state.decoder.Decode(adts)
 	case format.IsOpus:
-		// Opus needs a decoder binary; skipped until wired.
-		return nil, 0, 0, fmt.Errorf("opus decoding not wired")
+		if len(payload) < 4 {
+			return nil, 48000, 1, nil
+		}
+		if state.opus == nil {
+			decoder, err := opus.NewDecoderWithOutput(48000, 1)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("create opus decoder: %w", err)
+			}
+			state.opus = &decoder
+		}
+		const maxOpusSamples = 5760 // RFC 6716 maximum packet duration: 120 ms at 48 kHz.
+		if cap(state.opusBuf) < maxOpusSamples {
+			state.opusBuf = make([]int16, maxOpusSamples)
+		}
+		samples := state.opusBuf[:maxOpusSamples]
+		n, err := state.opus.DecodeToInt16(payload, samples)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("decode opus packet: %w", err)
+		}
+		pcm := make([]byte, n*2)
+		for i, sample := range samples[:n] {
+			binary.LittleEndian.PutUint16(pcm[i*2:], uint16(sample))
+		}
+		return pcm, 48000, 1, nil
 	default: // LPCM: swap big-endian wire samples to little-endian
 		out := make([]byte, len(payload))
 		for i := 0; i+1 < len(payload); i += 2 {
@@ -151,11 +222,12 @@ func decodeAudio(state *audioDecodeState, format airplay.AudioFormat, payload []
 
 // FfmpegDecoder streams AAC (ADTS) through ffmpeg and reads s16le PCM.
 type FfmpegDecoder struct {
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	stdin    interface{ Write([]byte) (int, error) }
-	avail    []byte
-	channels int
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	stdin      interface{ Write([]byte) (int, error) }
+	avail      []byte
+	sampleRate int
+	channels   int
 }
 
 // NewFfmpegDecoder spawns `ffmpeg -i - -f s16le -` for the given format.
@@ -175,7 +247,7 @@ func NewFfmpegDecoder(sampleRate, channels int) (*FfmpegDecoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	dec := &FfmpegDecoder{cmd: cmd, stdin: stdin, channels: channels}
+	dec := &FfmpegDecoder{cmd: cmd, stdin: stdin, sampleRate: sampleRate, channels: channels}
 	cmd.Stdout = dec
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("audio decode: ffmpeg unavailable (%w)", err)
@@ -201,7 +273,7 @@ func (d *FfmpegDecoder) Decode(adts []byte) ([]byte, int, int, error) {
 	out := d.avail
 	d.avail = nil
 	d.mu.Unlock()
-	return out, 0, d.channels, nil
+	return out, d.sampleRate, d.channels, nil
 }
 
 // Close terminates ffmpeg.

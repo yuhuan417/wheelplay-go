@@ -71,6 +71,7 @@ func (l *Listener) Serve(bind net.IP, port int) error {
 			_ = tc.SetNoDelay(true)
 			_ = tc.SetKeepAlive(true)
 		}
+		l.logger(fmt.Sprintf("airplay tcp accepted from %s", conn.RemoteAddr()))
 		session := NewSession(conn, l.cfg, l.identity, l.pairings, l.mfi, l.listener, l.media, l.logger)
 		l.mu.Lock()
 		if l.closed {
@@ -80,6 +81,7 @@ func (l *Listener) Serve(bind net.IP, port int) error {
 		}
 		l.sessions[session] = struct{}{}
 		l.mu.Unlock()
+		l.listener.OnTCPAccepted(session)
 		go func() {
 			defer func() {
 				l.mu.Lock()

@@ -111,12 +111,14 @@ func (t *BtTether) HasInternet() bool {
 	if t.InternetCheck != nil {
 		return t.InternetCheck()
 	}
-	conn, err := net.DialTimeout("tcp", "1.1.1.1:443", 4*time.Second)
-	if err != nil {
-		return false
+	for _, target := range []string{"223.5.5.5:443", "119.29.29.29:443", "1.1.1.1:443"} {
+		conn, err := net.DialTimeout("tcp", target, 4*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
 	}
-	_ = conn.Close()
-	return true
+	return false
 }
 
 // dhcp dispatches to the injected seam or the real runner.
@@ -128,7 +130,7 @@ func (t *BtTether) dhcp(ctx context.Context, iface string) error {
 }
 
 // runDHCP obtains an address on the BNEP interface. After DHCP the interface
-// carries the default route and resolver entries, so ACME/DuckDNS traffic
+// carries the default route and resolver entries, so ACME/DNSPod traffic
 // flows without touching the Wi-Fi AP.
 func (t *BtTether) runDHCP(ctx context.Context, iface string) error {
 	clients := [][]string{

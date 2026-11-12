@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/binary"
 	"math/big"
 	"sync"
@@ -141,6 +142,60 @@ func TestLinkHandshakeBothDirections(t *testing.T) {
 	}
 	if !bytes.Equal(got, []byte("payload-1")) {
 		t.Fatalf("data did not traverse the link: %q", got)
+	}
+}
+
+// TestDuplicateSynAfterNegotiationIsIgnored pins the fix for the SYN storm:
+// once negotiated, a retransmitted SYN must not be answered with another SYN,
+// or both peers bounce SYNs forever and the data channel starves.
+func TestDuplicateSynAfterNegotiationIsIgnored(t *testing.T) {
+	a, b := pipePair()
+	engineA := NewLinkEngine(WirelessLinkConfig(), a)
+	cfgB := WirelessLinkConfig()
+	cfgB.InitiateNegotiation = true
+	engineB := NewLinkEngine(cfgB, b)
+	if err := engineA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := engineB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !(engineA.Negotiated() && engineB.Negotiated()) {
+		pumpEngine(engineA, a)
+		pumpEngine(engineB, b)
+		engineA.AdvanceTime(time.Now())
+		engineB.AdvanceTime(time.Now())
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !engineA.Negotiated() || !engineB.Negotiated() {
+		t.Fatal("link did not negotiate")
+	}
+
+	// Drain anything the handshake left queued so only the injected SYN is
+	// measured.
+	for {
+		data, err := a.Recv(8192, 20*time.Millisecond)
+		if err != nil || len(data) == 0 {
+			break
+		}
+	}
+
+	// Inject a stale SYN into B after negotiation.
+	stale := engineA.buildFrame(controlSync, 0, 1, 1, engineA.localSync.encode())
+	if err := a.Send(stale); err != nil {
+		t.Fatal(err)
+	}
+	pumpEngine(engineB, b)
+
+	for {
+		data, err := a.Recv(8192, 50*time.Millisecond)
+		if err != nil || len(data) == 0 {
+			break
+		}
+		if len(data) >= 5 && data[4]&controlSync != 0 {
+			t.Fatal("a duplicate SYN must not be answered with another SYN")
+		}
 	}
 }
 
@@ -332,6 +387,60 @@ func TestSessionEndToEndWirelessControl(t *testing.T) {
 	}
 }
 
+func TestBluetoothResponderSendsSynAfterPeerMarker(t *testing.T) {
+	stream, peer := pipePair()
+	engine := NewLinkEngine(WirelessLinkConfig(), stream)
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the local marker; the peer marker starts Bluetooth synchronization.
+	if _, err := peer.Recv(64, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	engine.HandleInput(IAP2Marker)
+
+	frame, err := peer.Recv(128, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frame) < 10 || frame[0] != linkStartHigh || frame[1] != linkStartLow || frame[4]&controlSync == 0 {
+		t.Fatalf("peer marker must trigger an iAP2 SYN, got %x", frame)
+	}
+	peerSyn := engine.buildFrame(controlSync, 0, 100, 0, engine.localSync.encode())
+	engine.HandleInput(peerSyn)
+	response, err := peer.Recv(128, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response) != 9 || response[4]&controlAck == 0 || response[4]&controlSync != 0 {
+		t.Fatalf("peer SYN must receive a payloadless ACK, got %x", response)
+	}
+	if engine.Negotiated() {
+		t.Fatal("link must wait until the peer acknowledges our SYN")
+	}
+	peerAck := engine.buildFrame(controlAck, 0, 100, initialSequence, nil)
+	engine.HandleInput(peerAck)
+	if !engine.Negotiated() {
+		t.Fatal("link must become normal after the peer ACKs our SYN")
+	}
+}
+
+func TestHandlePayloadlessAcknowledgement(t *testing.T) {
+	stream, _ := pipePair()
+	engine := NewLinkEngine(WirelessLinkConfig(), stream)
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	frame := []byte{linkStartHigh, linkStartLow, 0, 9, controlAck, 0, 0, 0, 0}
+	for _, b := range frame[:8] {
+		frame[8] -= b
+	}
+	engine.HandleInput(append(append([]byte{}, IAP2Marker...), frame...))
+	if engine.IsDead() {
+		t.Fatalf("payloadless ACK must be accepted: %v", engine.DeadError())
+	}
+}
+
 // fakePhone simulates the iPhone side: marker → SYN → identification →
 // MFi cert/challenge → 0x5702 / 0x4300 requests.
 type fakePhone struct {
@@ -344,7 +453,11 @@ type fakePhone struct {
 	identificationStarted bool
 	trace                 bool
 	sent5702              int
-	logLines              []string
+	received5703          int
+	postAuthMessages      []uint16
+	// skipWifiRequest simulates a phone that never sends 0x5702.
+	skipWifiRequest bool
+	logLines        []string
 }
 
 func newFakePhone(t *testing.T, stream *pipeStream, accessoryKey *ecdsa.PrivateKey) *fakePhone {
@@ -419,6 +532,7 @@ func (f *fakePhone) handle(frame CsmFrame) {
 			f.t.Fatalf("identification name: %q", params[0].Value)
 		}
 		f.send(MsgIdentificationAccepted, nil)
+		f.send(MsgRequestAuthCertificate, nil)
 	case MsgAuthCertificate:
 		params, _ := DecodeParameters(frame.Body)
 		cert, err := x509.ParseCertificate(params[0].Value)
@@ -440,14 +554,21 @@ func (f *fakePhone) handle(frame CsmFrame) {
 		if ecdsa.Verify(f.cert.PublicKey.(*ecdsa.PublicKey), f.challenge, r, s) {
 			f.send(MsgAuthSucceeded, nil)
 			// Drive the wireless requests.
-			f.send(MsgRequestAccessoryWiFiConfig, nil)
+			if !f.skipWifiRequest {
+				f.send(MsgRequestAccessoryWiFiConfig, nil)
+				f.sent5702++
+			}
 			f.send(MsgCarPlayAvailability, EncodeParameters(
 				Parameter{ID: ParamGroupWireless, Value: EncodeParameters(Parameter{ID: 0, Value: []byte{1}})},
 			))
-			f.sent5702++
+			for _, id := range f.postAuthMessages {
+				f.send(id, nil)
+			}
 		} else {
 			f.send(MsgAuthFailed, nil)
 		}
+	case MsgAccessoryWiFiConfiguration:
+		f.received5703++
 	}
 }
 
@@ -471,4 +592,55 @@ func makeSelfSignedCert(key *ecdsa.PrivateKey) ([]byte, error) {
 		NotAfter:     time.Now().Add(24 * time.Hour),
 	}
 	return x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+}
+
+func TestLoadLocalMfiPreservesPKCS7CertificatePayload(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDER, err := makeSelfSignedCert(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der := func(tag byte, content []byte) []byte {
+		out := []byte{tag}
+		if len(content) < 128 {
+			out = append(out, byte(len(content)))
+		} else {
+			var encoded [4]byte
+			i := len(encoded)
+			for n := len(content); n > 0; n >>= 8 {
+				i--
+				encoded[i] = byte(n)
+			}
+			out = append(out, 0x80|byte(len(encoded)-i))
+			out = append(out, encoded[i:]...)
+		}
+		return append(out, content...)
+	}
+	oidData, _ := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1})
+	oidSignedData, _ := asn1.Marshal(pkcs7SignedDataOID)
+	innerContentInfo := der(0x30, oidData)
+	signedContent := append([]byte{0x02, 0x01, 0x01}, der(0x31, nil)...)
+	signedContent = append(signedContent, innerContentInfo...)
+	signedContent = append(signedContent, der(0xa0, certDER)...)
+	signedContent = append(signedContent, der(0x31, nil)...)
+	signedDER := der(0x30, signedContent)
+	p7b := der(0x30, append(append([]byte{}, oidSignedData...), der(0xa0, signedDER)...))
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := LoadLocalMfi(pkcs8, p7b)
+	if err != nil {
+		t.Fatalf("load PKCS#7 MFi asset: %v", err)
+	}
+	got, err := local.ReadCertificate(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, p7b) {
+		t.Fatal("MFi certificate wire payload was normalized instead of preserved")
+	}
 }

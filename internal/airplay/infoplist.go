@@ -1,6 +1,10 @@
 package airplay
 
-import "wheelplay-go/internal/bplist"
+import (
+	"strconv"
+
+	"wheelplay-go/internal/bplist"
+)
 
 // /info response builder (AirPlayInfoPlist.kt). Keys are written in the same
 // insertion order as the Kotlin encoder.
@@ -19,7 +23,7 @@ const (
 )
 
 // BuildInfoPlist produces the bplist body for GET /info.
-func BuildInfoPlist(cfg *Config, micEnabled bool) ([]byte, error) {
+func BuildInfoPlist(cfg *Config) ([]byte, error) {
 	d := bplist.NewDict()
 	d.Set("sourceVersion", cfg.SourceVersion)
 	features := carplayFeatures
@@ -39,7 +43,7 @@ func BuildInfoPlist(cfg *Config, micEnabled bool) ([]byte, error) {
 	d.Set("modes", buildModes())
 	if cfg.AudioEnabled {
 		d.Set("audioLatencies", buildAudioLatencies())
-		d.Set("audioFormats", buildAudioFormats(cfg, micEnabled))
+		d.Set("audioFormats", buildAudioFormats(cfg))
 	}
 	d.Set("extendedFeatures", []any{"vocoderInfo", "enhancedRequestCarUI"})
 
@@ -111,12 +115,12 @@ const (
 	pcmMono44kExtra = 0x400
 	pcmStereo48k    = 0xc000
 	pcmStereo44k    = 0xc00
-	opusFormat      = 0x70000000
 	aacLc48k        = 0x800000
 	aacLc44k        = 0x400000
+	opusFormats     = 0x70000000
 )
 
-func buildAudioFormats(cfg *Config, micEnabled bool) []any {
+func buildAudioFormats(cfg *Config) []any {
 	is48 := cfg.Entertainment48k
 	pcmVoice := uint64(pcmVoiceMask)
 	pcm := pcmVoice
@@ -128,37 +132,27 @@ func buildAudioFormats(cfg *Config, micEnabled bool) []any {
 		pcm |= pcmStereo44k
 		pcmMono |= pcmMono44kExtra
 	}
-	opus := uint64(opusFormat)
 	aacLc := uint64(aacLc44k)
 	if is48 {
 		aacLc = aacLc48k
 	}
-	pcmInput := pcmMono
-	if !micEnabled {
-		pcmInput = 0
-	}
-
-	entry := func(typ int, audioType string, output uint64, input uint64, withInput bool) *bplist.Dict {
+	entry := func(typ int, audioType string, output uint64) *bplist.Dict {
 		e := bplist.NewDict()
 		e.Set("type", uint64(typ))
 		e.Set("audioType", audioType)
 		e.Set("audioOutputFormats", output)
-		if withInput {
-			e.Set("audioInputFormats", input)
-		}
 		return e
 	}
-	_ = pcmVoice
 	out := []any{
-		entry(100, "compatibility", pcm, pcmInput, micEnabled),
-		entry(101, "compatibility", pcm, 0, false),
-		entry(100, "default", pcm|opus, pcmInput, micEnabled),
-		entry(100, "alert", pcm|opus, 0, false),
-		entry(100, "media", pcm, 0, false),
-		entry(100, "telephony", pcmMono|opus, pcmInput, micEnabled),
-		entry(100, "speechRecognition", pcmMono|opus, pcmInput, micEnabled),
-		entry(101, "default", pcm|opus, 0, false),
-		entry(102, "media", aacLc, 0, false),
+		entry(100, "compatibility", pcm),
+		entry(101, "compatibility", pcm),
+		entry(100, "default", pcm|opusFormats),
+		entry(100, "alert", pcm|opusFormats),
+		entry(100, "media", pcm),
+		entry(100, "telephony", pcmMono|opusFormats),
+		entry(100, "speechRecognition", pcmMono|opusFormats),
+		entry(101, "default", pcm|opusFormats),
+		entry(102, "media", aacLc),
 	}
 	return out
 }
@@ -230,11 +224,5 @@ func buildHidDevices(cfg *Config) []any {
 }
 
 func fmtHexUID(uid uint64) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, 16)
-	for i := 15; i >= 0; i-- {
-		out[i] = digits[uid&0xF]
-		uid >>= 4
-	}
-	return string(out)
+	return strconv.FormatUint(uid, 16)
 }

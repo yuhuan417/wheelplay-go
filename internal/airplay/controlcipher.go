@@ -13,7 +13,7 @@ import (
 // ControlCipher implements the ChaCha20-Poly1305 framing shared by the RTSP
 // control channel and the event channel (ControlCipher.kt):
 //
-//	[u16 LE ciphertext length][ciphertext][16-byte tag]
+//	[u16 LE plaintext length][ciphertext][16-byte tag]
 //
 // The 2-byte length header is the AEAD additional data; the nonce is
 // nonce64(counter) with an independent counter per direction. Outgoing
@@ -52,7 +52,7 @@ func (c *ControlCipher) Seal(w io.Writer, plaintext []byte) error {
 		nonce := Nonce64(c.counter)
 		c.counter++
 		header := make([]byte, controlHeaderSize)
-		binary.LittleEndian.PutUint16(header, uint16(len(chunk)+controlTagSize))
+		binary.LittleEndian.PutUint16(header, uint16(len(chunk)))
 		frame := c.aead.Seal(nil, nonce, chunk, header)
 		frame = append(header, frame...)
 		if _, err := w.Write(frame); err != nil {
@@ -70,8 +70,12 @@ func (c *ControlCipher) Offer(data []byte) ([]byte, error) {
 	c.buf = append(c.buf, data...)
 	var out []byte
 	for len(c.buf) >= controlHeaderSize {
-		total := controlHeaderSize + int(binary.LittleEndian.Uint16(c.buf[:controlHeaderSize]))
-		if total < controlHeaderSize+controlTagSize || total > controlHeaderSize+maxPayload+controlTagSize {
+		payloadLen := int(binary.LittleEndian.Uint16(c.buf[:controlHeaderSize]))
+		if payloadLen > maxPayload {
+			return nil, fmt.Errorf("control decrypt failed: bad frame length %d", payloadLen)
+		}
+		total := controlHeaderSize + payloadLen + controlTagSize
+		if total < controlHeaderSize+controlTagSize {
 			return nil, fmt.Errorf("control decrypt failed: bad frame length %d", total)
 		}
 		if len(c.buf) < total {

@@ -16,6 +16,12 @@ const (
 	maxRecvTimeout        = 300 * time.Second
 	maxPreTransportSends  = 5
 	maxPostTransportSends = 2
+
+	// proactiveWiFiGrace is how long the phone gets to send 0x5702 before the
+	// credentials are pushed unsolicited; the loop polls at this interval
+	// while it waits.
+	proactiveWiFiGrace = 3 * time.Second
+	proactiveWiFiPoll  = 1 * time.Second
 )
 
 // Terminal states for the control loop.
@@ -57,14 +63,23 @@ func (s ControlStage) String() string {
 
 // ControlResult summarises one control-loop run.
 type ControlResult struct {
-	Terminal                ControlTerminal
-	Stage                   ControlStage
-	ForwardedFrames         int
-	WiFiConfigurationsSent  int
-	CarPlayStartSessionSent int
-	TransportNotified       bool
-	WirelessAvailableSeen   bool
-	Error                   error
+	Terminal                            ControlTerminal
+	Stage                               ControlStage
+	ForwardedFrames                     int
+	WiFiConfigurationsSent              int
+	PostTransportWiFiConfigurationsSent int
+	CarPlayStartSessionSent             int
+	TransportNotified                   bool
+	WirelessAvailableSeen               bool
+	// WiFiConfigRequests counts the phone's 0x5702 requests.
+	WiFiConfigRequests int
+	// ProactiveWiFiSent is set when the credentials were pushed because the
+	// phone never asked for them.
+	ProactiveWiFiSent bool
+	// WirelessAvailability is the phone's 0x4300 wirelessAvailable value, or
+	// nil when it never sent one.
+	WirelessAvailability *bool
+	Error                error
 }
 
 // WirelessIdentification is the accessory identity payload.
@@ -85,6 +100,9 @@ type WirelessCarPlayEndpoint struct {
 	DeviceID      string
 	PublicKey     string
 	SourceVersion string
+	// AccessPointBSSID is the AP's own BSSID, sent as 0x5703 parameter 0 so
+	// iOS can join that BSS directly. Nil omits the parameter.
+	AccessPointBSSID []byte
 }
 
 // Validate mirrors Iap2WirelessCarPlayEndpoint validation.
@@ -104,6 +122,9 @@ func (e *WirelessCarPlayEndpoint) Validate() error {
 	if e.DeviceID == "" || e.PublicKey == "" || e.SourceVersion == "" {
 		return errors.New("iap2: endpoint device id, public key and source version are required")
 	}
+	if len(e.AccessPointBSSID) != 0 && len(e.AccessPointBSSID) != 6 {
+		return errors.New("iap2: endpoint access point BSSID must contain six bytes")
+	}
 	return nil
 }
 
@@ -113,6 +134,7 @@ type ControlCallbacks struct {
 	OnStartSessionSent func()
 	OnReady            func()
 	OnIncoming         func(frame *CsmFrame)
+	OnProgress         func(message string)
 }
 
 // RunWirelessControl executes the full identification → MFi → subscriptions
@@ -120,6 +142,11 @@ type ControlCallbacks struct {
 // the timeout elapses.
 func RunWirelessControl(session *Iap2Session, identification IdentificationInfo, mfiAuth MfiAuthenticator, endpoint *WirelessCarPlayEndpoint, timeout time.Duration, callbacks ControlCallbacks) ControlResult {
 	result := ControlResult{}
+	progress := func(message string) {
+		if callbacks.OnProgress != nil {
+			callbacks.OnProgress(message)
+		}
+	}
 	stage := func(s ControlStage) {
 		result.Stage = s
 	}
@@ -128,12 +155,14 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 		return result
 	}
 	stage(StageIdentified)
+	progress("identification accepted")
 
 	if err := RunMfiAuthentication(session, mfiAuth, 60*time.Second); err != nil {
 		result.Error = err
 		return result
 	}
 	stage(StageAuthenticated)
+	progress("MFi authentication accepted")
 
 	for _, sub := range Subscriptions() {
 		if err := session.Send(sub.ID, sub.Body); err != nil {
@@ -142,6 +171,7 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 		}
 	}
 	stage(StageSubscribed)
+	progress("update subscriptions sent")
 	if callbacks.OnReady != nil {
 		callbacks.OnReady()
 	}
@@ -151,10 +181,34 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 	if timeout > 0 && timeout != NoTimeout {
 		deadline = time.Now().Add(timeout)
 	}
+	// Give the phone a moment to ask for the credentials in the normal order
+	// before pushing them unsolicited; a phone that never sends 0x5702 has
+	// nothing to join with.
+	proactiveAt := time.Now().Add(proactiveWiFiGrace)
+	proactiveSent := false
+	wifiRequested := false
+	preTransportSends := 0
+	postTransportSends := 0
+	credentialFrame := func() []byte {
+		return AccessoryWiFiConfiguration(endpoint.AccessPointBSSID, endpoint.SSID,
+			endpoint.Passphrase, endpoint.SecurityType, endpoint.Channel)
+	}
 	for {
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			result.Terminal = TerminalTimedOut
 			return result
+		}
+		if !proactiveSent && !wifiRequested && !time.Now().Before(proactiveAt) {
+			if err := session.Send(MsgAccessoryWiFiConfiguration, credentialFrame()); err != nil {
+				result.Error = err
+				result.Terminal = TerminalChannelClosed
+				return result
+			}
+			result.WiFiConfigurationsSent++
+			preTransportSends++
+			result.ProactiveWiFiSent = true
+			proactiveSent = true
+			progress("tx=0x5703 proactive accessory-wifi-configuration")
 		}
 		recvTimeout := maxRecvTimeout
 		if !deadline.IsZero() {
@@ -168,6 +222,9 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 			}
 			recvTimeout = remaining
 		}
+		if !proactiveSent && !wifiRequested && recvTimeout > proactiveWiFiPoll {
+			recvTimeout = proactiveWiFiPoll
+		}
 		frame, err := session.Recv(recvTimeout)
 		if err != nil {
 			result.Error = err
@@ -175,6 +232,10 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 			return result
 		}
 		if frame == nil {
+			// A poll timeout while waiting for 0x5702 is not terminal.
+			if !proactiveSent && !wifiRequested {
+				continue
+			}
 			result.Terminal = TerminalTimedOut
 			return result
 		}
@@ -184,23 +245,39 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 			// the accessory answers up to 5 times; after 0x4301 has been
 			// sent the post-transport budget allows 2 more
 			// (MAX_PRE/POST_TRANSPORT_WIFI_CONFIGURATION_SENDS).
-			limit := maxPreTransportSends
-			if result.CarPlayStartSessionSent > 0 {
-				limit = maxPreTransportSends + maxPostTransportSends
+			result.WiFiConfigRequests++
+			progress("rx=0x5702 request-wifi-configuration")
+			wifiRequested = true
+			postTransport := result.TransportNotified
+			count, limit := preTransportSends, maxPreTransportSends
+			if postTransport {
+				count, limit = postTransportSends, maxPostTransportSends
 			}
-			if result.WiFiConfigurationsSent >= limit {
+			if count >= limit {
 				continue
 			}
-			bssid := bluetoothMacBytes(identification.BluetoothMac)
-			body := AccessoryWiFiConfiguration(bssid, endpoint.SSID, endpoint.Passphrase, endpoint.SecurityType, endpoint.Channel)
-			if err := session.Send(MsgAccessoryWiFiConfiguration, body); err != nil {
+			if err := session.Send(MsgAccessoryWiFiConfiguration, credentialFrame()); err != nil {
 				result.Error = err
 				result.Terminal = TerminalChannelClosed
 				return result
 			}
 			result.WiFiConfigurationsSent++
+			if postTransport {
+				postTransportSends++
+				result.PostTransportWiFiConfigurationsSent = postTransportSends
+			} else {
+				preTransportSends++
+			}
+			progress("tx=0x5703 accessory-wifi-configuration")
 		case MsgCarPlayAvailability:
 			// 0x4300 → 0x4301 CarPlay start session.
+			if availability, err := ParseCarPlayAvailability(frame.Body); err == nil {
+				result.WirelessAvailability = availability.WirelessAvailable
+				progress(fmt.Sprintf("rx=0x4300 availability wired=%s wireless=%s",
+					boolValue(availability.WiredAvailable), boolValue(availability.WirelessAvailable)))
+			} else {
+				progress("rx=0x4300 availability parse failed: " + err.Error())
+			}
 			if callbacks.BeforeStartSession != nil {
 				if err := callbacks.BeforeStartSession(); err != nil {
 					result.Error = err
@@ -214,21 +291,25 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 				return result
 			}
 			result.CarPlayStartSessionSent++
+			progress("tx=0x4301 carplay-start-session")
 			if callbacks.OnStartSessionSent != nil {
 				callbacks.OnStartSessionSent()
 			}
 		case MsgDeviceTransportIdentifier:
 			// 0x4E0E: one extra 0x5703 within the post-transport budget.
 			result.TransportNotified = true
-			if result.CarPlayStartSessionSent > 0 && result.WiFiConfigurationsSent < maxPreTransportSends+maxPostTransportSends {
-				bssid := bluetoothMacBytes(identification.BluetoothMac)
-				body := AccessoryWiFiConfiguration(bssid, endpoint.SSID, endpoint.Passphrase, endpoint.SecurityType, endpoint.Channel)
-				if err := session.Send(MsgAccessoryWiFiConfiguration, body); err == nil {
+			progress("rx=0x4e0e device-transport-identifier")
+			if postTransportSends < maxPostTransportSends {
+				if err := session.Send(MsgAccessoryWiFiConfiguration, credentialFrame()); err == nil {
 					result.WiFiConfigurationsSent++
+					postTransportSends++
+					result.PostTransportWiFiConfigurationsSent = postTransportSends
+					progress("tx=0x5703 post-transport accessory-wifi-configuration")
 				}
 			}
 		case MsgWirelessCarPlayUpdate:
 			result.WirelessAvailableSeen = true
+			progress("rx=0x4e0d wireless-carplay-update")
 		default:
 			result.ForwardedFrames++
 			if callbacks.OnIncoming != nil {
@@ -236,6 +317,77 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 			}
 		}
 	}
+}
+
+func boolValue(v *bool) string {
+	if v == nil {
+		return "unknown"
+	}
+	return fmt.Sprintf("%t", *v)
+}
+
+// CarPlayAvailability is the phone's 0x4300 body: what transports it offers
+// before the accessory answers with 0x4301.
+type CarPlayAvailability struct {
+	WiredAvailable      *bool
+	WirelessAvailable   *bool
+	BluetoothIdentifier string
+}
+
+// WirelessRejected reports that iOS will not join the accessory hotspot for
+// this session.
+func (a CarPlayAvailability) WirelessRejected() bool {
+	return a.WirelessAvailable != nil && !*a.WirelessAvailable
+}
+
+// ParseCarPlayAvailability decodes 0x4300 {group(0,wired); group(1,wireless)}
+// where each group is a parameter list (Iap2WirelessMessages.carPlayAvailability).
+func ParseCarPlayAvailability(body []byte) (CarPlayAvailability, error) {
+	var out CarPlayAvailability
+	params, err := DecodeParameters(body)
+	if err != nil {
+		return out, err
+	}
+	for _, p := range params {
+		switch p.ID {
+		case ParamGroupWired:
+			nested, err := DecodeParameters(p.Value)
+			if err != nil {
+				continue
+			}
+			out.WiredAvailable = optionalBoolParam(nested, 0)
+		case ParamGroupWireless:
+			nested, err := DecodeParameters(p.Value)
+			if err != nil {
+				continue
+			}
+			out.WirelessAvailable = optionalBoolParam(nested, 0)
+			out.BluetoothIdentifier = optionalStringParam(nested, 1)
+		}
+	}
+	if out.WiredAvailable == nil && out.WirelessAvailable == nil && out.BluetoothIdentifier == "" {
+		return out, fmt.Errorf("iap2: 0x4300 carries no CarPlay availability")
+	}
+	return out, nil
+}
+
+func optionalBoolParam(params []Parameter, id uint16) *bool {
+	for _, p := range params {
+		if p.ID == id && len(p.Value) >= 1 {
+			value := p.Value[0] != 0
+			return &value
+		}
+	}
+	return nil
+}
+
+func optionalStringParam(params []Parameter, id uint16) string {
+	for _, p := range params {
+		if p.ID == id && len(p.Value) > 0 {
+			return ParamString(p.Value)
+		}
+	}
+	return ""
 }
 
 // ParseWirelessCarPlayAvailability decodes 0x4E0D {u8(0) availability}.

@@ -85,7 +85,15 @@ func (s *Session) CurrentSender() *StreamSender {
 // SetHooks installs the controller hooks (when they are not known at
 // construction time).
 func (s *Session) SetHooks(hooks SessionHooks) {
+	s.mu.Lock()
 	s.hooks = hooks
+	s.mu.Unlock()
+}
+
+func (s *Session) hooksSnapshot() SessionHooks {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hooks
 }
 
 // NewSession builds the web session.
@@ -101,16 +109,25 @@ func NewSession(hooks SessionHooks, displayWidth, displayHeight int) *Session {
 	}
 	s.touch = &TouchLease{}
 	s.touch.SetDelegate(func(contacts []airplay.Contact) bool {
-		if hooks == nil {
+		current := s.hooksSnapshot()
+		if current == nil {
 			return false
 		}
-		return hooks.SendTouch(contacts)
+		return current.SendTouch(contacts)
 	})
 	s.audio = NewAudioBridge()
+	s.audio.SetCallbacks(func(playback, _ bool) {
+		if sender := s.CurrentSender(); sender != nil {
+			if !playback {
+				sender.ClearAudio()
+			}
+			sender.ControlJSON(s.audio.RouteMessage())
+		}
+	})
 	s.video = NewVideoSource(displayWidth, displayHeight)
 	s.video.SetRecovery(airplayStreamType, func(bool) {
-		if hooks != nil {
-			hooks.RequestKeyframe()
+		if current := s.hooksSnapshot(); current != nil {
+			current.RequestKeyframe()
 		}
 	})
 	return s
@@ -157,6 +174,7 @@ func (s *Session) SetSize(width, height int) {
 	s.generation++
 	s.videoActive = false
 	s.mu.Unlock()
+	s.video.SetDisplaySize(width, height)
 	s.video.Stop(airplayStreamType)
 }
 
@@ -187,8 +205,10 @@ func (s *Session) ReportViewport(width, height int) bool {
 	s.viewportW, s.viewportH, s.viewportSet = width, height, true
 	adaptive := s.adaptive
 	s.mu.Unlock()
-	if adaptive && s.hooks != nil {
-		s.hooks.ApplyViewport(width, height)
+	if adaptive {
+		if hooks := s.hooksSnapshot(); hooks != nil {
+			hooks.ApplyViewport(width, height)
+		}
 	}
 	return true
 }
@@ -284,7 +304,8 @@ func (s *Session) TLSError() string {
 
 // RequestPhoneConnection applies the 3 s rate limit and delegates.
 func (s *Session) RequestPhoneConnection() string {
-	if s.hooks == nil {
+	hooks := s.hooksSnapshot()
+	if hooks == nil {
 		return "无法启动连接，请在 Android 上检查连接设置"
 	}
 	s.mu.Lock()
@@ -294,7 +315,7 @@ func (s *Session) RequestPhoneConnection() string {
 	}
 	s.phoneConnectAt = time.Now()
 	s.mu.Unlock()
-	return s.hooks.RequestPhoneConnection()
+	return hooks.RequestPhoneConnection()
 }
 
 // AddViewer registers a viewer (for the offline monitor).
@@ -345,8 +366,8 @@ func (s *Session) refreshOfflineLocked() {
 			return
 		}
 		s.mu.Unlock()
-		if s.hooks != nil {
-			s.hooks.BrowserOfflineTimeout()
+		if hooks := s.hooksSnapshot(); hooks != nil {
+			hooks.BrowserOfflineTimeout()
 		}
 		s.SetStage("浏览器离线超时，iPhone 已断开")
 	})

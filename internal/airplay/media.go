@@ -1,9 +1,11 @@
 package airplay
 
 import (
+	"fmt"
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wheelplay-go/internal/bplist"
@@ -21,8 +23,6 @@ type MediaSink interface {
 	// OnAudioRtp delivers each decrypted RTP packet (header + payload).
 	OnAudioRtp(streamType int, format AudioFormat, packet []byte, sample uint32)
 	OnAudioStopped(streamType int)
-	OnMicrophoneStarted(streamType int)
-	OnMicrophoneStopped(streamType int)
 }
 
 // MediaHandler is negotiated by the RTSP session for each SETUP
@@ -47,16 +47,15 @@ const IapDataStreamUUID = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
 type MediaEngine struct {
 	cfg    *Config
 	sink   MediaSink
-	mic    bool
 	mfi    MfiAuthenticator
 	logger func(string)
 
-	mu        sync.Mutex
-	streams   map[string]closer
-	audioMeta map[string]*audioMeta
-	micConfs  map[string]*MicrophoneConfig
-	tunnel    func(bridge *TunnelBridge) bool
-	captures  map[string]func()
+	mu         sync.Mutex
+	streams    map[string]closer
+	pendingIap map[string]*tunnelEntry
+	audioMeta  map[string]*audioMeta
+	tunnel     func(bridge *TunnelBridge) bool
+	captures   map[string]func()
 }
 
 type closer interface{ Close() }
@@ -71,27 +70,27 @@ type audioMeta struct {
 }
 
 type audioStreamEntry struct {
-	stream *AudioStream
-	meta   *audioMeta
-	port   int
+	stream  *AudioStream
+	meta    *audioMeta
+	port    int
+	packets atomic.Uint64
 }
 
 // NewMediaEngine builds the engine. The NTP clock is per session; feedback
 // reads it from the session.
-func NewMediaEngine(cfg *Config, sink MediaSink, mic bool, mfi MfiAuthenticator, logger func(string)) *MediaEngine {
+func NewMediaEngine(cfg *Config, sink MediaSink, mfi MfiAuthenticator, logger func(string)) *MediaEngine {
 	if logger == nil {
 		logger = func(string) {}
 	}
 	return &MediaEngine{
-		cfg:       cfg,
-		sink:      sink,
-		mic:       mic,
-		mfi:       mfi,
-		logger:    logger,
-		streams:   make(map[string]closer),
-		audioMeta: make(map[string]*audioMeta),
-		micConfs:  make(map[string]*MicrophoneConfig),
-		captures:  make(map[string]func()),
+		cfg:        cfg,
+		sink:       sink,
+		mfi:        mfi,
+		logger:     logger,
+		streams:    make(map[string]closer),
+		pendingIap: make(map[string]*tunnelEntry),
+		audioMeta:  make(map[string]*audioMeta),
+		captures:   make(map[string]func()),
 	}
 }
 
@@ -116,6 +115,8 @@ func (e *MediaEngine) OnScreen(s *Session, streamType int, params *bplist.Dict) 
 		return 0, false
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
+	e.logger(fmt.Sprintf("airplay screen setup type=%d port=%d connectionID=%s", streamType, port,
+		unsignedPlistDecimal(params, "streamConnectionID")))
 	ss := &screenListenerEntry{engine: e, session: s, streamType: streamType, ln: ln, key: key}
 	go ss.acceptLoop()
 	e.mu.Lock()
@@ -136,6 +137,8 @@ type screenListenerEntry struct {
 	closed     bool
 	mu         sync.Mutex
 	stream     *ScreenStream
+	firstFrame sync.Once
+	frameCount atomic.Uint64
 }
 
 func (l *screenListenerEntry) acceptLoop() {
@@ -143,6 +146,7 @@ func (l *screenListenerEntry) acceptLoop() {
 	if err != nil {
 		return
 	}
+	l.engine.logger(fmt.Sprintf("airplay screen stream connected type=%d remote=%s", l.streamType, conn.RemoteAddr()))
 	shared := l.session.SharedSecret()
 	if shared == nil {
 		_ = conn.Close()
@@ -155,7 +159,11 @@ func (l *screenListenerEntry) acceptLoop() {
 		return
 	}
 	stream, err := NewScreenStream(conn, key, l, func(err error) {
-		l.engine.logger("screen stream closed: " + l.key)
+		reason := "peer EOF"
+		if err != nil {
+			reason = err.Error()
+		}
+		l.engine.logger("screen stream closed: " + l.key + " reason=" + reason)
 		l.engine.mu.Lock()
 		if cur, ok := l.engine.streams[l.key]; ok && cur == closer(l) {
 			delete(l.engine.streams, l.key)
@@ -176,16 +184,26 @@ func (l *screenListenerEntry) acceptLoop() {
 
 // OnCodec forwards the negotiated codec.
 func (l *screenListenerEntry) OnCodec(codec VideoCodec) {
+	l.engine.logger(fmt.Sprintf("airplay screen codec type=%d codec=%d", l.streamType, codec))
 	l.engine.sink.OnVideoCodec(l.streamType, codec)
 }
 
 // OnConfig forwards codec-specific data.
 func (l *screenListenerEntry) OnConfig(codecData []byte) {
+	l.engine.logger(fmt.Sprintf("airplay screen config type=%d codec-data=%d", l.streamType, len(codecData)))
 	l.engine.sink.OnVideoConfig(l.streamType, codecData)
 }
 
 // OnFrame forwards a decrypted frame and renders diagnostics.
 func (l *screenListenerEntry) OnFrame(frame *ScreenFrame) {
+	count := l.frameCount.Add(1)
+	if count == 1 {
+		l.engine.logger(fmt.Sprintf("airplay screen first frame type=%d bytes=%d keyframe=%t pts=%d",
+			l.streamType, len(frame.AnnexB), frame.Keyframe, frame.PtsUs))
+	} else if count%30 == 0 {
+		l.engine.logger(fmt.Sprintf("airplay screen frames type=%d count=%d latest-bytes=%d keyframe=%t",
+			l.streamType, count, len(frame.AnnexB), frame.Keyframe))
+	}
 	l.engine.sink.OnVideoFrame(l.streamType, frame)
 }
 
@@ -218,6 +236,8 @@ func (e *MediaEngine) OnAudio(s *Session, streamType int, params *bplist.Dict) (
 	latencyMs := int(params.Uint("audioLatencyMs"))
 	connID := unsignedPlistDecimal(params, "streamConnectionID")
 	format := AudioFormatFromBits(bits, streamType, audioType)
+	e.logger(fmt.Sprintf("airplay audio setup type=%d audioType=%s format=0x%x codec=%s rate=%d channels=%d latency=%dms",
+		streamType, audioType, bits, audioCodecName(format), format.SampleRate, format.Channels, latencyMs))
 
 	// Tear down any previous stream/meta for this type.
 	e.closeAudioKey(key, streamType)
@@ -228,7 +248,7 @@ func (e *MediaEngine) OnAudio(s *Session, streamType int, params *bplist.Dict) (
 	}
 	meta := &audioMeta{format: format, streamConnection: connID, audioLatencyMs: latencyMs}
 	entry := &audioStreamEntry{meta: meta}
-	stream, err := NewAudioStream(format, decKey, &audioPacketRouter{engine: e, session: s, streamType: streamType, entry: entry})
+	stream, err := NewAudioStream(format, decKey, &audioPacketRouter{engine: e, streamType: streamType, entry: entry})
 	if err != nil {
 		return nil, false
 	}
@@ -245,15 +265,6 @@ func (e *MediaEngine) OnAudio(s *Session, streamType int, params *bplist.Dict) (
 		}
 	}
 
-	// Microphone negotiation for telephony/speech-recognition streams.
-	if streamType == StreamAudioMain && (audioType == "telephony" || audioType == "speechRecognition") {
-		if cfg := e.buildMicrophoneConfig(s, params, format); cfg != nil {
-			e.mu.Lock()
-			e.micConfs[key] = cfg
-			e.mu.Unlock()
-		}
-	}
-
 	e.mu.Lock()
 	e.streams[key] = stream
 	e.audioMeta[key] = meta
@@ -264,13 +275,17 @@ func (e *MediaEngine) OnAudio(s *Session, streamType int, params *bplist.Dict) (
 
 type audioPacketRouter struct {
 	engine     *MediaEngine
-	session    *Session
 	streamType int
 	entry      *audioStreamEntry
 }
 
 // OnRtp routes a decrypted packet into the sink, recording origin state.
 func (r *audioPacketRouter) OnRtp(format AudioFormat, packet []byte, sample uint32) {
+	count := r.entry.packets.Add(1)
+	if count == 1 || count%500 == 0 {
+		r.engine.logger(fmt.Sprintf("airplay audio packets type=%d count=%d bytes=%d sample=%d",
+			r.streamType, count, len(packet)-RTPHeaderLen, sample))
+	}
 	meta := r.entry.meta
 	r.engine.mu.Lock()
 	first := !meta.started
@@ -286,61 +301,24 @@ func (r *audioPacketRouter) OnRtp(format AudioFormat, packet []byte, sample uint
 	r.engine.sink.OnAudioRtp(r.streamType, format, packet, sample)
 }
 
+func audioCodecName(format AudioFormat) string {
+	switch {
+	case format.IsAac:
+		return "AAC"
+	case format.IsOpus:
+		return "Opus"
+	default:
+		return "LPCM"
+	}
+}
+
 func (r *audioPacketRouter) OnError(err error) {
 	r.engine.logger("audio packet error: " + err.Error())
 }
 
-// buildMicrophoneConfig mirrors CarPlayMediaEngine.microphoneConfig.
-func (e *MediaEngine) buildMicrophoneConfig(s *Session, params *bplist.Dict, format AudioFormat) *MicrophoneConfig {
-	if !e.mic {
-		return nil
-	}
-	phonePort := int(params.Uint("dataPort"))
-	if phonePort <= 0 {
-		return nil
-	}
-	framesPerPacket := int(params.Uint("framesPerPacket"))
-	frameMillis := 20
-	if framesPerPacket > 0 {
-		frameMillis = framesPerPacket * 1000 / int(format.RtpClockRate)
-		if frameMillis < 5 {
-			frameMillis = 5
-		}
-		if frameMillis > 60 {
-			frameMillis = 60
-		}
-	}
-	cfg := &MicrophoneConfig{
-		StreamType:  StreamAudioMain,
-		DataPort:    phonePort,
-		FrameMillis: frameMillis,
-		Format:      format,
-		ConnID:      unsignedPlistDecimal(params, "streamConnectionID"),
-	}
-	shared := s.SharedSecret()
-	if shared == nil {
-		return nil
-	}
-	key, err := DeriveDataStreamInputKey(shared, cfg.ConnID)
-	if err != nil {
-		return nil
-	}
-	cfg.Key = key
-	return cfg
-}
-
-// MicrophoneConfig describes the negotiated mic uplink.
-type MicrophoneConfig struct {
-	StreamType  int
-	DataPort    int
-	FrameMillis int
-	Format      AudioFormat
-	ConnID      string
-	Key         []byte
-}
-
 // OnDataStream negotiates the iAP2 tunnel stream (type 130).
 func (e *MediaEngine) OnDataStream(s *Session, params *bplist.Dict) (*bplist.Dict, bool) {
+	e.logger("airplay data stream setup received")
 	clientType := params.String("clientTypeUUID")
 	if clientType != IapDataStreamUUID {
 		e.logger("data stream rejected: unexpected clientTypeUUID")
@@ -376,19 +354,13 @@ func (e *MediaEngine) OnDataStream(s *Session, params *bplist.Dict) (*bplist.Dic
 	}
 
 	key := streamKey(s.ID(), "data", StreamData)
-	handler := e.tunnelHandler()
-	accepted := false
-	if handler != nil {
-		accepted = handler(bridge)
-	}
-	if !accepted {
-		e.logger("iap tunnel handler rejected the stream")
-		bridge.Close()
-		tunnel.Close()
-		return resp, true
-	}
+	entry := &tunnelEntry{tunnel: tunnel, bridge: bridge, session: s, engine: e}
 	e.mu.Lock()
-	e.streams[key] = &tunnelEntry{tunnel: tunnel, bridge: bridge, session: s, engine: e}
+	if old, ok := e.streams[key]; ok {
+		old.Close()
+	}
+	e.streams[key] = entry
+	e.pendingIap[key] = entry
 	e.mu.Unlock()
 	go tunnel.Serve()
 	return resp, true
@@ -484,7 +456,24 @@ func (e *MediaEngine) OnSessionClosed(s *Session) {
 }
 
 // OnSetupResponseSent is invoked after each RTSP response flush.
-func (e *MediaEngine) OnSetupResponseSent(s *Session) {}
+func (e *MediaEngine) OnSetupResponseSent(s *Session) {
+	key := streamKey(s.ID(), "data", StreamData)
+	e.mu.Lock()
+	entry := e.pendingIap[key]
+	if entry != nil {
+		delete(e.pendingIap, key)
+	}
+	handler := e.tunnel
+	e.mu.Unlock()
+	if entry == nil {
+		return
+	}
+	if handler == nil || !handler(entry.bridge) {
+		e.logger("iap tunnel handler rejected the stream after SETUP response")
+		entry.Close()
+		s.Close()
+	}
+}
 
 func keySession(key string) string {
 	for i := 0; i < len(key); i++ {
@@ -498,11 +487,13 @@ func keySession(key string) string {
 func (e *MediaEngine) closeStreamKeys(match func(string) bool) {
 	var toClose []closer
 	var audioKeys []string
+	var audioStopped []int
 	e.mu.Lock()
 	for key, c := range e.streams {
 		if match(key) {
 			toClose = append(toClose, c)
 			delete(e.streams, key)
+			delete(e.pendingIap, key)
 			if _, isAudio := e.audioMeta[key]; isAudio {
 				audioKeys = append(audioKeys, key)
 			}
@@ -511,14 +502,14 @@ func (e *MediaEngine) closeStreamKeys(match func(string) bool) {
 	for _, key := range audioKeys {
 		meta := e.audioMeta[key]
 		delete(e.audioMeta, key)
-		delete(e.micConfs, key)
 		if meta != nil {
-			// Capture the type outside the lock via closure.
-			st := streamTypeFromKey(key)
-			go func(t int) { e.sink.OnAudioStopped(t) }(st)
+			audioStopped = append(audioStopped, streamTypeFromKey(key))
 		}
 	}
 	e.mu.Unlock()
+	for _, streamType := range audioStopped {
+		e.sink.OnAudioStopped(streamType)
+	}
 	for _, c := range toClose {
 		c.Close()
 	}
@@ -527,13 +518,6 @@ func (e *MediaEngine) closeStreamKeys(match func(string) bool) {
 func (e *MediaEngine) closeAudioKey(key string, streamType int) {
 	e.closeStreamKeys(func(k string) bool { return k == key })
 	_ = streamType
-}
-
-// MicrophoneConfigFor returns the negotiated mic configuration, if any.
-func (e *MediaEngine) MicrophoneConfigFor(s *Session, streamType int) *MicrophoneConfig {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.micConfs[streamKey(s.ID(), "audio", streamType)]
 }
 
 // unsignedPlistDecimal formats a plist integer as its unsigned decimal

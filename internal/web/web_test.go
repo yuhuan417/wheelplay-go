@@ -3,10 +3,12 @@ package web
 import (
 	"bytes"
 	"encoding/binary"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"wheelplay-go/internal/airplay"
+	"wheelplay-go/internal/probe"
 )
 
 func TestWVC1RoundTrip(t *testing.T) {
@@ -40,6 +42,79 @@ func TestWVC1Magic(t *testing.T) {
 	}
 }
 
+func TestBrowserClientForwardsVideoToWebSocketSender(t *testing.T) {
+	sender := NewStreamSender(nil, nil, nil)
+	defer sender.Close()
+	client := &browserClient{sender: sender}
+	config := &WVC1Config{StreamType: 110, Codec: 1, Width: 1280, Height: 720,
+		CodecData: []byte{0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x42, 0xc0, 0x28, 0x01, 0x00, 0x02, 0x68, 0xce}}
+	client.OnConfig(config)
+	client.OnFrame(110, []byte{0, 0, 0, 1, 0x65}, true, 987654)
+
+	payload, binaryFrame, ok := sender.Drain()
+	if !ok || !binaryFrame {
+		t.Fatal("video config was not queued as a binary WebSocket frame")
+	}
+	parsedConfig, err := ParseWVC1Config(payload)
+	if err != nil || parsedConfig.Codec != 1 || parsedConfig.Width != 1280 {
+		t.Fatalf("queued config = %+v, err=%v", parsedConfig, err)
+	}
+	payload, binaryFrame, ok = sender.Drain()
+	if !ok || !binaryFrame {
+		t.Fatal("video frame was not queued as a binary WebSocket frame")
+	}
+	parsedFrame, err := ParseWVC1Frame(payload)
+	if err != nil || !parsedFrame.Keyframe || parsedFrame.PtsUs != 987654 {
+		t.Fatalf("queued video frame = %+v, err=%v", parsedFrame, err)
+	}
+}
+
+func TestAudioPlaybackRequestedByDefault(t *testing.T) {
+	bridge := NewAudioBridge()
+	if playback, _ := bridge.RouteMessage()["playback"].(bool); !playback {
+		t.Fatal("browser audio playback must be enabled by default")
+	}
+}
+
+type testSessionHooks struct {
+	touches     int
+	keyframes   int
+	viewports   int
+	offline     int
+	connections int
+}
+
+func (h *testSessionHooks) RequestPhoneConnection() string {
+	h.connections++
+	return "started"
+}
+func (h *testSessionHooks) SendTouch([]airplay.Contact) bool { h.touches++; return true }
+func (h *testSessionHooks) ApplyViewport(int, int)           { h.viewports++ }
+func (h *testSessionHooks) BrowserOfflineTimeout()           { h.offline++ }
+func (h *testSessionHooks) RequestKeyframe()                 { h.keyframes++ }
+
+func TestLateInstalledHooksReceiveTouchAndVideoRecovery(t *testing.T) {
+	session := NewSession(nil, 1280, 720)
+	hooks := &testSessionHooks{}
+	session.SetHooks(hooks)
+
+	client := new(int)
+	if !session.Touch().Claim(client) {
+		t.Fatal("touch lease claim failed")
+	}
+	if !session.Touch().Touch(client, []Contact{{ID: 0, X: 0.5, Y: 0.5, Down: true}}, time.Now()) {
+		t.Fatal("touch delegate did not use hooks installed after session construction")
+	}
+	avcC := []byte{0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x28, 0x01, 0x00, 0x02, 0x68, 0xCE}
+	if !session.Video().Configure(airplayStreamType, 1, avcC) {
+		t.Fatal("test video config rejected")
+	}
+	session.Video().RequestKeyframe(true)
+	if hooks.touches != 1 || hooks.keyframes != 1 {
+		t.Fatalf("late hooks calls: touches=%d keyframes=%d", hooks.touches, hooks.keyframes)
+	}
+}
+
 func TestWPA1RoundTripAndValidation(t *testing.T) {
 	pcm := make([]byte, 800) // 400 mono frames = 50 ms at 8 kHz
 	packet, err := BuildWPA1(100, 8000, 1, true, 7, pcm)
@@ -64,18 +139,6 @@ func TestWPA1RoundTripAndValidation(t *testing.T) {
 	}
 	if _, err := ParseWPA1([]byte{1, 2, 3}); err == nil {
 		t.Fatal("short packet must be rejected")
-	}
-}
-
-func TestWPM1RoundTrip(t *testing.T) {
-	pcm := []byte{1, 2, 3, 4}
-	packet := BuildWPM1(128, 42, pcm)
-	id, seq, out, err := ParseWPM1(packet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id != 128 || seq != 42 || !bytes.Equal(out, pcm) {
-		t.Fatalf("mic packet: %d %d %x", id, seq, out)
 	}
 }
 
@@ -204,8 +267,8 @@ func TestStreamSenderAudioBudget(t *testing.T) {
 }
 
 func TestStreamSenderVideoOverflowWaitsForKeyframe(t *testing.T) {
-	requests := 0
-	s := NewStreamSender(func() { requests++ }, nil, nil)
+	var requests atomic.Int64
+	s := NewStreamSender(func() { requests.Add(1) }, nil, nil)
 	defer s.Close()
 	for i := 0; i < 20; i++ {
 		s.Video(bytes.Repeat([]byte{byte(i)}, 500*1024), false) // > 16 frames and > 6 MiB total
@@ -217,7 +280,7 @@ func TestStreamSenderVideoOverflowWaitsForKeyframe(t *testing.T) {
 	if !waiting || videoLen != 0 {
 		t.Fatalf("overflow must clear the queue: waiting=%v len=%d", waiting, videoLen)
 	}
-	if requests == 0 {
+	if requests.Load() == 0 {
 		t.Fatal("backlog callback must fire")
 	}
 	// Delta frames are dropped until a keyframe arrives.
@@ -252,6 +315,40 @@ func TestVideoSourceConfigValidation(t *testing.T) {
 	bad := []byte{0x01, 0x64}
 	if src.Configure(110, 1, bad) {
 		t.Fatal("short avcC must be rejected")
+	}
+}
+
+type videoCapture struct {
+	frames int
+	key    bool
+	pts    uint64
+}
+
+func (v *videoCapture) OnConfig(*WVC1Config) {}
+func (v *videoCapture) OnFrame(_ byte, _ []byte, keyframe bool, ptsUs uint64) {
+	v.frames++
+	v.key = keyframe
+	v.pts = ptsUs
+}
+func (v *videoCapture) OnStopped(byte) {}
+
+func TestVideoSourceReplaysRecentKeyframeOnAttach(t *testing.T) {
+	src := NewVideoSource(1280, 720)
+	config := []byte{0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x42, 0xc0, 0x28, 0x01, 0x00, 0x02, 0x68, 0xce}
+	if !src.Configure(110, 1, config) {
+		t.Fatal("valid H.264 config rejected")
+	}
+	src.Frame(110, []byte{0, 0, 0, 1, 0x65}, true, 1234)
+	consumer := &videoCapture{}
+	if !src.Attach(consumer, src.Config()) {
+		t.Fatal("video consumer attach failed")
+	}
+	if consumer.frames != 1 || !consumer.key || consumer.pts != 1234 {
+		t.Fatalf("recent keyframe was not replayed: %+v", consumer)
+	}
+	src.Frame(110, []byte{0, 0, 0, 1, 0x41}, false, 2234)
+	if consumer.frames != 2 || consumer.key || consumer.pts != 2234 {
+		t.Fatalf("live delta did not follow replayed keyframe: %+v", consumer)
 	}
 }
 
@@ -294,12 +391,12 @@ func TestAvcParameterSets(t *testing.T) {
 }
 
 func TestConnmanStatusBody(t *testing.T) {
-	if len(connmanStatusBody) != 46 {
-		t.Fatalf("status body must be 46 bytes, is %d", len(connmanStatusBody))
+	if len(probe.ConnmanStatusBody) != 46 {
+		t.Fatalf("status body must be 46 bytes, is %d", len(probe.ConnmanStatusBody))
 	}
 	want := "<html>\n<head>\n</head>\n<body>\n</body>\n</html>\n\n"
-	if connmanStatusBody != want {
-		t.Fatalf("body: %q", connmanStatusBody)
+	if string(probe.ConnmanStatusBody) != want {
+		t.Fatalf("body: %q", probe.ConnmanStatusBody)
 	}
 }
 

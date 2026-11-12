@@ -8,20 +8,23 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"wheelplay-go/internal/airplay"
+	"wheelplay-go/internal/probe"
 )
 
 // Server is one LAN listener (HTTP or HTTPS) hosting the static assets and
-// the /stream WebSocket (LanWebServer.kt). WebCodecs video and browser
-// microphone require the secure listener.
+// the /stream WebSocket (LanWebServer.kt). WebCodecs video requires HTTPS.
 type Server struct {
 	session *Session
 	secure  bool
 	mux     *http.ServeMux
+
+	probeHits *int64
 
 	mu     sync.Mutex
 	viewer *browserClient
@@ -36,11 +39,14 @@ type browserClient struct {
 	server *Server
 	remote string
 
-	mu        sync.Mutex
-	lastSeen  time.Time
-	firstSeen bool // connected but no message yet (8 s client timeout)
-	ended     bool
+	mu               sync.Mutex
+	lastSeen         time.Time
+	firstSeen        bool // connected but no message yet (8 s client timeout)
+	ended            bool
+	touchUnavailable bool
 }
+
+var _ WebVideoConsumer = (*browserClient)(nil)
 
 // NewServer builds one listener; secure selects the HTTPS behaviour.
 func NewServer(session *Session, secure bool) *Server {
@@ -51,19 +57,13 @@ func NewServer(session *Session, secure bool) *Server {
 }
 
 // Handler exposes the HTTP handler (tests, custom embedding).
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 
-// connmanStatusBody is the exact 46-byte probe page (TeslaWifiProbe.kt).
-const connmanStatusBody = "<html>\n<head>\n</head>\n<body>\n</body>\n</html>\n\n"
+// SetProbeCounter wires the shared connectivity-check counter (the status page
+// reports DNS + HTTP checks together).
+func (s *Server) SetProbeCounter(counter *int64) { s.probeHits = counter }
 
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("/online/status.html", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-ConnMan-Status", "online")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(connmanStatusBody))
-	})
 	s.mux.HandleFunc("/tls.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -105,7 +105,43 @@ func (s *Server) registerRoutes() {
 }
 
 // ServeHTTP implements http.Handler with the WebSocket route wired in.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.serve(w, r) }
+
+// serve answers connectivity checks before anything else: they are plain HTTP
+// and the rooted routing resolves those names here, so a normal page would read
+// as a captive portal (TeslaWifiProbe.answer).
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	if s.answerProbe(w, r) {
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+// answerProbe writes the local answer for a check request and reports whether
+// the request was one.
+func (s *Server) answerProbe(w http.ResponseWriter, r *http.Request) bool {
+	answer, ok := probe.HTTPAnswer(r.Host, r.URL.Path)
+	if !ok {
+		return false
+	}
+	if s.probeHits != nil {
+		atomic.AddInt64(s.probeHits, 1)
+	}
+	log.Printf("Wi-Fi 联网检测：%s %s 来自 %s（Host: %s）", r.Method, r.URL.RequestURI(), r.RemoteAddr, r.Host)
+	w.Header().Set("Cache-Control", "no-store")
+	if answer.Status == http.StatusNoContent {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	w.Header().Set("Content-Type", "text/html")
+	if answer.Connman {
+		w.Header().Set(probe.StatusHeader, probe.StatusHeaderValue)
+		w.Header().Set(probe.CacheHeader, probe.CacheHeaderValue)
+	}
+	w.WriteHeader(answer.Status)
+	_, _ = w.Write(answer.Body)
+	return true
+}
 
 // upgrader validates the Origin against the Host header (same-origin rule).
 func (s *Server) checkOrigin(r *http.Request) bool {
@@ -252,7 +288,9 @@ func (c *browserClient) readLoop() {
 				c.disconnect("无效的控制消息")
 				return
 			}
-			c.server.session.Audio().Input(c, data)
+			// Binary messages are reserved for server-to-browser media frames.
+			c.disconnect("无效的控制消息")
+			return
 		case websocket.TextMessage:
 			if !c.handleText(data) {
 				return
@@ -281,11 +319,10 @@ func (c *browserClient) handleText(data []byte) bool {
 		sender.Control(CtrlStatus, status, false)
 	case "audio-ready":
 		playback, _ := msg["playback"].(bool)
-		microphone, _ := msg["microphone"].(bool)
 		if !playback {
 			sender.ClearAudio()
 		}
-		session.Audio().Ready(c, playback, microphone)
+		session.Audio().Ready(c, playback)
 	case "audio-ack":
 		seq, ok := toUint64(msg["sequence"])
 		if !ok || seq < 0 || seq > 0xFFFFFFFF {
@@ -316,9 +353,16 @@ func (c *browserClient) handleText(data []byte) bool {
 		}
 		sender.WebCodecs().markAttempted()
 		if config := session.Video().Config(); config != nil {
-			frame := BuildWVC1Config(config.StreamType, config.Codec, config.Width, config.Height, config.CodecData)
-			sender.Control(CtrlWebCodecsConfig, frame, true)
+			log.Printf("browser video requested remote=%s codec=%d size=%dx%d codecData=%d source=%v", c.remote,
+				config.Codec, config.Width, config.Height, len(config.CodecData), session.Video().Performance().Snapshot())
+			if !session.Video().Attach(c, config) {
+				log.Printf("browser video attach failed remote=%s", c.remote)
+				return true
+			}
+			c.OnConfig(config)
 			session.Video().RequestKeyframe(true)
+		} else {
+			log.Printf("browser video requested remote=%s but no valid AirPlay video config exists", c.remote)
 		}
 	case "webcodecs-ready":
 		sender.WebCodecs().setActive(true)
@@ -329,8 +373,21 @@ func (c *browserClient) handleText(data []byte) bool {
 		if reason == "" || len(reason) > 200 {
 			reason = "decoder unavailable"
 		}
+		if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 4096 {
+			log.Printf("browser video decoder failed remote=%s reason=%q detail=%s", c.remote, reason, detail)
+		} else {
+			log.Printf("browser video decoder failed remote=%s reason=%q", c.remote, reason)
+		}
 		sender.WebCodecs().fail(reason)
 		// No fallback transport: the video stays stopped with the error.
+	case "webcodecs-report":
+		if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 4096 {
+			log.Printf("browser video report remote=%s detail=%s", c.remote, detail)
+		}
+	case "audio-report":
+		if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 1024 {
+			log.Printf("browser audio report remote=%s detail=%s", c.remote, detail)
+		}
 	case "webcodecs-unsupported":
 		reason, _ := msg["reason"].(string)
 		if reason == "" || len(reason) > 120 {
@@ -361,8 +418,24 @@ func (c *browserClient) handleText(data []byte) bool {
 			contacts = append(contacts, Contact{ID: id, X: x, Y: y, Down: down})
 		}
 		if !session.Touch().Touch(c, contacts, time.Now()) {
-			reply, _ := json.Marshal(map[string]any{"type": "input-unavailable"})
-			sender.Control(CtrlInputUnavailable, reply, false)
+			log.Printf("browser touch unavailable remote=%s owner=%t contacts=%d", c.remote, session.Touch().OwnerIs(c), len(contacts))
+			c.mu.Lock()
+			changed := !c.touchUnavailable
+			c.touchUnavailable = true
+			c.mu.Unlock()
+			if changed {
+				reply, _ := json.Marshal(map[string]any{"type": "input-unavailable"})
+				sender.Control(CtrlInputUnavailable, reply, false)
+			}
+		} else {
+			c.mu.Lock()
+			changed := c.touchUnavailable
+			c.touchUnavailable = false
+			c.mu.Unlock()
+			if changed {
+				reply, _ := json.Marshal(map[string]any{"type": "input-ready"})
+				sender.Control(CtrlInputReady, reply, false)
+			}
 		}
 	default:
 		c.disconnect("无效的控制消息")
@@ -373,6 +446,7 @@ func (c *browserClient) handleText(data []byte) bool {
 
 // writeLoop drains the sender to the socket; writes are serialized here.
 func (c *browserClient) writeLoop() {
+	var videoFrames int64
 	for {
 		payload, binaryFrame, ok := c.sender.Drain()
 		if !ok {
@@ -390,8 +464,12 @@ func (c *browserClient) writeLoop() {
 		if binaryFrame {
 			if _, err := ParseWPA1(payload); err == nil {
 				c.sender.WebCodecs().addFrame()
-			} else if _, err := ParseWVC1Frame(payload); err == nil {
+			} else if frame, err := ParseWVC1Frame(payload); err == nil {
 				c.sender.WebCodecs().addFrame()
+				videoFrames++
+				if videoFrames == 1 || videoFrames%150 == 0 {
+					log.Printf("browser video frames sent remote=%s count=%d bytes=%d keyframe=%t", c.remote, videoFrames, len(frame.Payload), frame.Keyframe)
+				}
 			} else if cfg, err := ParseWVC1Config(payload); err == nil {
 				_ = cfg
 			}
@@ -411,6 +489,7 @@ func (c *browserClient) disconnect(reason string) {
 	if c.sender != nil {
 		c.sender.Close()
 	}
+	c.server.session.Video().Detach(c)
 	c.server.session.Audio().Detach(c)
 	c.server.session.Touch().Drop(c)
 	c.server.session.RemoveViewer(c)
@@ -423,6 +502,29 @@ func (c *browserClient) disconnect(reason string) {
 	_ = c.conn.WriteControl(websocket.CloseMessage,
 		websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason), time.Now().Add(time.Second))
 	_ = c.conn.Close()
+}
+
+// OnConfig, OnFrame and OnStopped connect the active browser to AirPlay video.
+func (c *browserClient) OnConfig(config *WVC1Config) {
+	if c.sender == nil || config == nil {
+		return
+	}
+	frame := BuildWVC1Config(config.StreamType, config.Codec, config.Width, config.Height, config.CodecData)
+	c.sender.Control(CtrlWebCodecsConfig, frame, true)
+}
+
+func (c *browserClient) OnFrame(streamType byte, annexB []byte, keyframe bool, ptsUs uint64) {
+	if c.sender == nil {
+		return
+	}
+	c.sender.Video(BuildWVC1Frame(streamType, keyframe, ptsUs, annexB), keyframe)
+}
+
+func (c *browserClient) OnStopped(streamType byte) {
+	if c.sender == nil {
+		return
+	}
+	c.sender.ControlJSON(map[string]any{"type": "webcodecs-stop", "streamType": streamType})
 }
 
 // Stop terminates all viewers of this server.

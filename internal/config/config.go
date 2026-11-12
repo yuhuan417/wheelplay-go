@@ -21,12 +21,6 @@ const (
 	OfflineFiveMinutes = "5min"
 )
 
-// Microphone source values.
-const (
-	MicDisabled = "disabled"
-	MicBrowser  = "browser"
-)
-
 // Config is the full settings file.
 type Config struct {
 	// Identity (generated once, persisted).
@@ -55,9 +49,8 @@ type Config struct {
 	RightHandDrive           bool              `json:"rightHandDrive"`
 
 	// Audio.
-	AudioDisabled     bool   `json:"audioDisabled"`
-	MediaBufferMillis int    `json:"mediaBufferMillis"` // {300,500,1000}
-	MicrophoneSource  string `json:"microphoneSource"`  // disabled|browser
+	AudioDisabled     bool `json:"audioDisabled"`
+	MediaBufferMillis int  `json:"mediaBufferMillis"` // {300,500,1000}
 
 	// Hotspot / wireless connection.
 	ManualHotspotSSID       string `json:"manualHotspotSsid"`
@@ -78,14 +71,7 @@ type Config struct {
 	HTTPSEnabled bool   `json:"httpsEnabled"`
 	WebHostname  string `json:"webHostname"`
 
-	// Tesla compatibility.
-	TeslaEnabled          bool   `json:"teslaEnabled"`
-	TeslaAddress          string `json:"teslaAddress"`
-	TeslaHTTPMappingPort  int    `json:"teslaHttpMappingPort"`
-	TeslaHTTPSMappingPort int    `json:"teslaHttpsMappingPort"`
-	TeslaProbeResponder   bool   `json:"teslaProbeResponder"`
-
-	// DuckDNS own domain.
+	// DNSPod own domain.
 	OwnDomain OwnDomainSettings `json:"ownDomain"`
 
 	// Topology: pure-AP Wi-Fi with Bluetooth-tethered renewal.
@@ -96,11 +82,14 @@ type Config struct {
 	HostapdConf        string `json:"hostapdConf"` // default /etc/hostapd/hostapd.conf
 }
 
-// OwnDomainSettings mirrors OwnDomainSettings.kt.
+// OwnDomainSettings mirrors OwnDomainSettings.kt (DNSPod over the Tencent
+// Cloud API).
 type OwnDomainSettings struct {
 	Enabled   bool   `json:"enabled"`
-	Subdomain string `json:"subdomain"`
-	Token     string `json:"token"`
+	Zone      string `json:"zone"`
+	Record    string `json:"record"`
+	SecretID  string `json:"secretId"`
+	SecretKey string `json:"secretKey"`
 	Email     string `json:"email"`
 }
 
@@ -174,16 +163,12 @@ func Default() Config {
 		HideBottomBar:          true,
 		AudioDisabled:          false,
 		MediaBufferMillis:      300,
-		MicrophoneSource:       MicDisabled,
 		ManualHotspotChannel:   0,
 		CarPlayAppearance:      AppearanceDay,
 		BrowserOfflinePolicy:   OfflineKeep,
 		HTTPPort:               8080,
 		HTTPSPort:              8443,
 		HTTPSEnabled:           true,
-		TeslaAddress:           "100.96.0.1",
-		TeslaHTTPMappingPort:   80,
-		TeslaHTTPSMappingPort:  443,
 		OwnDomain:              OwnDomainSettings{},
 	}
 }
@@ -227,11 +212,6 @@ func (c *Config) normalize() {
 			c.DisplayLastWidth, c.DisplayLastHeight = 0, 0
 		}
 	}
-	switch c.MicrophoneSource {
-	case MicBrowser, MicDisabled:
-	default:
-		c.MicrophoneSource = MicDisabled
-	}
 	switch c.CarPlayAppearance {
 	case AppearanceDay, AppearanceNight:
 	default:
@@ -248,9 +228,6 @@ func (c *Config) normalize() {
 	if c.HTTPSPort < 1024 || c.HTTPSPort > 65535 || c.HTTPSPort == c.HTTPPort {
 		c.HTTPSPort = 8443
 	}
-	if c.HTTPSMappingPortConflicts() {
-		c.TeslaHTTPSMappingPort = 443
-	}
 	if c.Pairings == nil {
 		c.Pairings = make(map[string]string)
 	}
@@ -263,11 +240,6 @@ func (c *Config) normalize() {
 	if c.SafeAreas == nil {
 		c.SafeAreas = make(map[string]string)
 	}
-}
-
-// HTTPSMappingPortConflicts reports equal mapping ports.
-func (c *Config) HTTPSMappingPortConflicts() bool {
-	return c.TeslaHTTPMappingPort == c.TeslaHTTPSMappingPort
 }
 
 // OfflinePolicyMillis converts the policy to a timer duration.
