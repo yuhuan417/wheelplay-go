@@ -10,10 +10,9 @@ import (
 // insertion order as the Kotlin encoder.
 
 const (
-	carplayFeatures      = uint64(0x615653aee2)
-	carplayAudioFeatures = uint64(0x10004540a00)
-	displayFeatureKnobs  = 0x02
-	displayFeatureTouch  = 0x08
+	carplayFeatures     = uint64(0x615653aee2)
+	displayFeatureKnobs = 0x02
+	displayFeatureTouch = 0x08
 )
 
 // Feature constants for resource entries.

@@ -7,6 +7,22 @@ import (
 	"wheelplay-go/internal/airplay"
 )
 
+func TestMediaStreamClassificationMatchesWheelPlay(t *testing.T) {
+	for _, audioType := range []string{"media", "MEDIA"} {
+		if !isMediaPlayback(airplay.AudioFormat{AudioType: audioType, PayloadType: 100}) {
+			t.Errorf("%s stream should be media", audioType)
+		}
+	}
+	for _, audioType := range []string{"default", "alert", "compatibility", "telephony", "speechRecognition"} {
+		if isMediaPlayback(airplay.AudioFormat{AudioType: audioType, PayloadType: airplay.StreamAudioHQ}) {
+			t.Errorf("%s stream should not be media", audioType)
+		}
+	}
+	if !isMediaPlayback(airplay.AudioFormat{AudioType: "unknown", PayloadType: airplay.StreamAudioHQ}) {
+		t.Fatal("unknown high-quality stream should be classified as media")
+	}
+}
+
 type audioTestWriter struct{ bytes.Buffer }
 
 func TestFfmpegDecoderPreservesNegotiatedSampleRate(t *testing.T) {

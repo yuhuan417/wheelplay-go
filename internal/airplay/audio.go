@@ -82,30 +82,36 @@ func AudioFormatFromBits(bits uint64, payloadType int, audioType string) AudioFo
 		}
 		return f
 	}
-	// LPCM table (bits → rate, channels).
-	pcmMap := []struct {
-		bit      uint64
-		rate     int
-		channels int
-	}{
-		{0x4, 8000, 1}, {0x8, 8000, 2},
-		{0x10, 16000, 1}, {0x20, 16000, 2},
-		{0x40, 24000, 1}, {0x80, 24000, 2},
-		{0x100, 32000, 1}, {0x200, 32000, 2},
-		{0x400, 44100, 1}, {0x800, 44100, 2},
-		{0x4000, 48000, 1}, {0x8000, 48000, 2},
+	// PCM_FORMAT in the native implementation is an exact format-bit lookup.
+	switch bits {
+	case 0x4:
+		f.SampleRate, f.Channels = 8000, 1
+	case 0x8:
+		f.SampleRate, f.Channels = 8000, 2
+	case 0x10:
+		f.SampleRate, f.Channels = 16000, 1
+	case 0x20:
+		f.SampleRate, f.Channels = 16000, 2
+	case 0x40:
+		f.SampleRate, f.Channels = 24000, 1
+	case 0x80:
+		f.SampleRate, f.Channels = 24000, 2
+	case 0x100:
+		f.SampleRate, f.Channels = 32000, 1
+	case 0x200:
+		f.SampleRate, f.Channels = 32000, 2
+	case 0x400:
+		f.SampleRate, f.Channels = 44100, 1
+	case 0x800:
+		f.SampleRate, f.Channels = 44100, 2
+	case 0x4000:
+		f.SampleRate, f.Channels = 48000, 1
+	case 0x8000:
+		f.SampleRate, f.Channels = 48000, 2
+	default:
+		f.SampleRate, f.Channels = 44100, 2
 	}
-	for _, m := range pcmMap {
-		if bits&m.bit != 0 {
-			f.SampleRate = m.rate
-			f.Channels = m.channels
-			f.RtpClockRate = uint32(m.rate)
-			return f
-		}
-	}
-	f.SampleRate = 44100
-	f.Channels = 2
-	f.RtpClockRate = 44100
+	f.RtpClockRate = uint32(f.SampleRate)
 	return f
 }
 

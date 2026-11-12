@@ -113,7 +113,7 @@ func (s *StreamSender) Audio(packet []byte, sequence uint32) {
 	if p, err := ParseWPA1(packet); err == nil {
 		item.stream = p.Stream
 		item.media = p.Media
-		item.duration = time.Duration(p.DurationMillis()) * time.Millisecond
+		item.duration = p.Duration()
 	} else {
 		item.duration = 100 * time.Millisecond / 16
 	}
@@ -305,6 +305,7 @@ func (s *StreamSender) Drain() (payload []byte, binaryFrame bool, ok bool) {
 			return out.payload, out.binary, true
 		}
 		// 2. Audio, gated by the in-flight ACK window.
+		s.dropStaleAudioLocked(time.Now())
 		if len(s.audio) > 0 && len(s.inFlight) < audioInFlightWindow {
 			now := time.Now()
 			// Drop stale in-flight entries.
@@ -334,6 +335,17 @@ func (s *StreamSender) Drain() (payload []byte, binaryFrame bool, ok bool) {
 		}
 		s.cond.Wait()
 	}
+}
+
+func (s *StreamSender) dropStaleAudioLocked(now time.Time) {
+	kept := s.audio[:0]
+	for _, item := range s.audio {
+		if now.Sub(item.at) > s.audioBudgetMillis(item.media) {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	s.audio = kept
 }
 
 // ControlJSON marshals and enqueues a JSON control reply.

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Binary frame magics (all little-endian u32 at offset 0).
@@ -163,6 +164,11 @@ type WPA1Packet struct {
 // DurationMillis computes the PCM duration.
 func (p *WPA1Packet) DurationMillis() int {
 	return len(p.PCM) * 1000 / (p.SampleRate * p.Channels * 2)
+}
+
+// Duration is the exact PCM duration used for queue budgets.
+func (p *WPA1Packet) Duration() time.Duration {
+	return time.Duration(len(p.PCM)) * time.Second / time.Duration(p.SampleRate*p.Channels*2)
 }
 
 // ParseWPA1 decodes an audio packet; non-conforming packets return an error.

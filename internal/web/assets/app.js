@@ -399,8 +399,8 @@ if (typeof document !== 'undefined') {
   for (const radio of audioOutputRadios) radio.checked = radio.value === audioOutputMode;
   function updateAudioOutputNote() {
     $('audio-output-note').textContent = audioOutputMode === 'bluetooth'
-      ? '请在 iPhone 的音频输出中选择已配对的车机蓝牙设备。'
-      : 'CarPlay 音频由此浏览器播放。';
+      ? '浏览器不播放 CarPlay 音频；请在 iPhone 的音频输出中选择已配对的车机蓝牙设备。'
+      : 'CarPlay 下行音频由此浏览器播放。';
   }
   // Read-only diagnostic snapshots; counters never include video payloads.
   const performanceStats = { source: null, transport: null };

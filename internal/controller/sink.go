@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,14 +29,26 @@ type Sink struct {
 }
 
 type audioDecodeState struct {
-	format  airplay.AudioFormat
-	decoder *FfmpegDecoder
-	opus    *opus.Decoder
-	opusBuf []int16
-	media   bool
-	packets atomic.Uint64
-	errors  atomic.Uint64
+	format   airplay.AudioFormat
+	decoder  *FfmpegDecoder
+	opus     *opus.Decoder
+	opusBuf  []int16
+	media    bool
+	queue    chan audioPacket
+	stop     chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
+	packets  atomic.Uint64
+	dropped  atomic.Uint64
+	errors   atomic.Uint64
 }
+
+type audioPacket struct {
+	rtp    []byte
+	sample uint32
+}
+
+const audioQueueCapacity = 192
 
 // NewSink builds the sink.
 func NewSink(session *web.Session) *Sink {
@@ -92,22 +105,81 @@ func (s *Sink) OnScreenStreamActive(streamType int, active bool) {
 
 // OnAudioStarted records the stream start.
 func (s *Sink) OnAudioStarted(streamType int, format airplay.AudioFormat, firstSample uint32) {
-	s.mu.Lock()
-	s.audioStates[streamType] = &audioDecodeState{
+	state := &audioDecodeState{
 		format: format,
-		media:  format.AudioType == "media" || (format.AudioType == "" && streamType == airplay.StreamAudioHQ),
+		media:  isMediaPlayback(format),
+		queue:  make(chan audioPacket, audioQueueCapacity),
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
 	}
+	go s.runAudioDecode(streamType, state)
+	s.mu.Lock()
+	previous := s.audioStates[streamType]
+	s.audioStates[streamType] = state
 	s.mu.Unlock()
+	stopAudioDecode(previous)
 	fmt.Printf("audio stream ready type=%d codec=%s rate=%d channels=%d first-sample=%d\n",
 		streamType, audioFormatLabel(format), format.SampleRate, format.Channels, firstSample)
 }
 
-// OnAudioRtp decodes one RTP packet and forwards PCM to the browser.
+func isMediaPlayback(format airplay.AudioFormat) bool {
+	switch strings.ToLower(format.AudioType) {
+	case "default", "alert", "compatibility", "telephony", "speechrecognition":
+		return false
+	case "media":
+		return true
+	default:
+		return format.PayloadType == airplay.StreamAudioHQ
+	}
+}
+
+// OnAudioRtp queues one RTP packet so decoding cannot block the UDP receive loop.
 func (s *Sink) OnAudioRtp(streamType int, format airplay.AudioFormat, packet []byte, sample uint32) {
 	s.mu.Lock()
 	state := s.audioStates[streamType]
 	s.mu.Unlock()
 	if state == nil {
+		return
+	}
+	job := audioPacket{rtp: append([]byte(nil), packet...), sample: sample}
+	select {
+	case <-state.stop:
+		return
+	case state.queue <- job:
+	default:
+		dropped := state.dropped.Add(1)
+		if dropped == 1 || dropped%100 == 0 {
+			fmt.Printf("audio queue full type=%d dropped=%d codec=%s\n", streamType, dropped, audioFormatLabel(format))
+		}
+	}
+}
+
+func (s *Sink) runAudioDecode(streamType int, state *audioDecodeState) {
+	defer close(state.done)
+	defer func() {
+		if state.decoder != nil {
+			state.decoder.Close()
+		}
+	}()
+	for {
+		select {
+		case <-state.stop:
+			return
+		case job := <-state.queue:
+			select {
+			case <-state.stop:
+				return
+			default:
+			}
+			s.decodeAndForwardAudio(streamType, state, job)
+		}
+	}
+}
+
+func (s *Sink) decodeAndForwardAudio(streamType int, state *audioDecodeState, job audioPacket) {
+	format := state.format
+	packet := job.rtp
+	if len(packet) < airplay.RTPHeaderLen {
 		return
 	}
 	payload := packet[airplay.RTPHeaderLen:]
@@ -126,6 +198,11 @@ func (s *Sink) OnAudioRtp(streamType int, format airplay.AudioFormat, packet []b
 		}
 		return
 	}
+	select {
+	case <-state.stop:
+		return
+	default:
+	}
 	bridge := s.session.Audio()
 	out, ok := bridge.Output(uint32(streamType), rate, channels, state.media, pcm)
 	if !ok {
@@ -135,7 +212,7 @@ func (s *Sink) OnAudioRtp(streamType int, format airplay.AudioFormat, packet []b
 		sender.Audio(out, bridge.AtomicSequence())
 	}
 	if count == 1 || count%500 == 0 {
-		fmt.Printf("audio forwarded type=%d packets=%d pcm=%dB rate=%d channels=%d\n", streamType, count, len(pcm), rate, channels)
+		fmt.Printf("audio forwarded type=%d packets=%d pcm=%dB rate=%d channels=%d sample=%d\n", streamType, count, len(pcm), rate, channels, job.sample)
 	}
 }
 
@@ -156,14 +233,20 @@ func (s *Sink) OnAudioStopped(streamType int) {
 	state := s.audioStates[streamType]
 	delete(s.audioStates, streamType)
 	s.mu.Unlock()
-	if state != nil && state.decoder != nil {
-		state.decoder.Close()
-	}
+	stopAudioDecode(state)
 	if sender := s.session.CurrentSender(); sender != nil {
 		if msg := s.session.Audio().StreamStopped(uint32(streamType)); msg != nil {
 			sender.ControlJSON(msg)
 		}
 	}
+}
+
+func stopAudioDecode(state *audioDecodeState) {
+	if state == nil {
+		return
+	}
+	state.stopOnce.Do(func() { close(state.stop) })
+	<-state.done
 }
 
 // decodeAudio turns one RTP payload into little-endian PCM for the browser.
@@ -172,8 +255,7 @@ func (s *Sink) OnAudioStopped(streamType int) {
 func decodeAudio(state *audioDecodeState, format airplay.AudioFormat, payload []byte) ([]byte, int, int, error) {
 	switch {
 	case format.IsAac:
-		au := airplay.AacAccessUnit(payload)
-		if au == nil {
+		if len(payload) == 0 {
 			return nil, 0, 0, fmt.Errorf("bad aac access unit")
 		}
 		if state.decoder == nil {
@@ -183,7 +265,7 @@ func decodeAudio(state *audioDecodeState, format airplay.AudioFormat, payload []
 			}
 			state.decoder = dec
 		}
-		adts := airplay.AdtsFrame(au, format.SampleRate, format.Channels)
+		adts := airplay.AdtsFrame(payload, format.SampleRate, format.Channels)
 		return state.decoder.Decode(adts)
 	case format.IsOpus:
 		if len(payload) < 4 {

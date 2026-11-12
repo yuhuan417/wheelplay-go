@@ -264,6 +264,8 @@ func (s *Session) handleSetup(req *Request) bool {
 			continue
 		}
 		streamType := int(entry.Uint("type"))
+		s.logger(fmt.Sprintf("airplay setup stream type=%d audioType=%q audioFormat=0x%x",
+			streamType, entry.String("audioType"), entry.Uint("audioFormat")))
 		switch streamType {
 		case StreamScreenMain, StreamScreenCluster:
 			port, ok2 := s.media.OnScreen(s, streamType, entry)
@@ -769,6 +771,11 @@ func (s *Session) handleInfo(req *Request) {
 		s.writeResponse(req, 500, "")
 		return
 	}
+	formats := 0
+	if s.cfg.AudioEnabled {
+		formats = len(buildAudioFormats(s.cfg))
+	}
+	s.logger(fmt.Sprintf("airplay /info audioEnabled=%t audioFormats=%d", s.cfg.AudioEnabled, formats))
 	s.writeResponse(req, 200, ContentTypeBinaryPlist, out)
 }
 

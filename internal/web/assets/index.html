@@ -25,7 +25,7 @@
 <details class="secure-setup" id="secure-setup"><summary>视频需要 HTTPS</summary><p>普通局域网 HTTP 页面无法使用 WebCodecs 视频。先在 Android 应用的「设置 → 权限与连接帮助 → 浏览器 HTTPS 证书」查看本设备的指纹，逐字核对下方 SHA-256 指纹，再下载证书并在车机浏览器信任。随后打开 HTTPS 页面。</p><code id="tls-fingerprint">正在读取…</code><div class="secure-links"><a href="/certificate.crt" download="wheelplay-certificate.crt">下载本地证书</a><a id="https-entry" href="#">打开 HTTPS 页面</a></div><p id="tls-error" role="status"></p></details>
 <form id="connect-form"><button class="primary" id="connect" type="submit"><span id="connect-label">启动显示</span> <!-- Google Material Icons: arrow_forward, Apache-2.0; docs/UPSTREAM.md. --><svg class="material-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z"/></svg></button></form>
 <p id="message" role="alert"></p>
-<footer>iPhone 直连车机蓝牙时，需先在 iPhone 与车机配对，再从 iPhone 的音频输出中选择车机。</footer>
+<footer>浏览器模式接收 CarPlay 下行音频，不提供麦克风输入。使用车机蓝牙模式时，需在 iPhone 与车机配对并从 iPhone 的音频输出中选择车机。</footer>
 </section>
 <section id="display" hidden aria-label="CarPlay 画面">
 <canvas id="wc-canvas" width="0" height="0" aria-label="CarPlay 画面" hidden></canvas>

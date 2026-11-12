@@ -115,7 +115,7 @@ func (b *AudioBridge) SetMediaBuffer(millis int) {
 // Output builds a WPA1 packet from decoded PCM and tracks media streams.
 func (b *AudioBridge) Output(stream uint32, sampleRate, channels int, media bool, pcm []byte) ([]byte, bool) {
 	b.mu.Lock()
-	if b.owner == nil {
+	if b.owner == nil || !b.playbackRequested || !b.playbackReady {
 		b.mu.Unlock()
 		return nil, false
 	}
