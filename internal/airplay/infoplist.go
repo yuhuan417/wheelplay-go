@@ -10,9 +10,10 @@ import (
 // insertion order as the Kotlin encoder.
 
 const (
-	carplayFeatures     = uint64(0x615653aee2)
-	displayFeatureKnobs = 0x02
-	displayFeatureTouch = 0x08
+	carplayFeatures      = uint64(0x615653aee2)
+	carplayAudioFeatures = uint64(0x10004540a00)
+	displayFeatureKnobs  = 0x02
+	displayFeatureTouch  = 0x08
 )
 
 // Feature constants for resource entries.
@@ -27,7 +28,7 @@ func BuildInfoPlist(cfg *Config) ([]byte, error) {
 	d.Set("sourceVersion", cfg.SourceVersion)
 	features := carplayFeatures
 	if !cfg.AudioEnabled {
-		features &= ^uint64(0x10004540a00)
+		features &= ^carplayAudioFeatures
 	}
 	d.Set("features", features)
 	d.Set("statusFlags", uint64(4))

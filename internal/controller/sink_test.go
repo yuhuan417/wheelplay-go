@@ -25,6 +25,26 @@ func TestMediaStreamClassificationMatchesWheelPlay(t *testing.T) {
 
 type audioTestWriter struct{ bytes.Buffer }
 
+func TestDecodeAACPassesPayloadToADTSLikeWheelPlay(t *testing.T) {
+	writer := &audioTestWriter{}
+	state := &audioDecodeState{decoder: &FfmpegDecoder{
+		stdin: writer, sampleRate: 48000, channels: 2,
+	}}
+	payload := []byte{0x11, 0x22, 0x33}
+	_, rate, channels, err := decodeAudio(state, airplay.AudioFormat{
+		IsAac: true, SampleRate: 48000, Channels: 2,
+	}, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rate != 48000 || channels != 2 {
+		t.Fatalf("AAC PCM format = %dHz/%dch, want 48000Hz/2ch", rate, channels)
+	}
+	if got := writer.Bytes(); len(got) != 7+len(payload) || !bytes.Equal(got[7:], payload) {
+		t.Fatalf("ffmpeg input = %x, want ADTS header followed by payload %x", got, payload)
+	}
+}
+
 func TestFfmpegDecoderPreservesNegotiatedSampleRate(t *testing.T) {
 	decoder := &FfmpegDecoder{stdin: &audioTestWriter{}, sampleRate: 48000, channels: 2}
 	_, rate, channels, err := decoder.Decode([]byte{1, 2, 3})

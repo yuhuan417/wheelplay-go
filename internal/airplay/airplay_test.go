@@ -545,7 +545,7 @@ func TestInfoPlistStructure(t *testing.T) {
 	out, _ = BuildInfoPlist(&cfg)
 	v, _ = bplist.Decode(out)
 	d = v.(*bplist.Dict)
-	if d.Uint("features") != carplayFeatures&^uint64(0x10004540a00) {
+	if d.Uint("features") != carplayFeatures&^carplayAudioFeatures {
 		t.Fatalf("audio-disabled features: %x", d.Uint("features"))
 	}
 	if len(d.Array("audioFormats")) != 0 {
