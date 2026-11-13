@@ -1,5 +1,5 @@
 // Command wheelplay-go re-implements the WheelPlay Android app on a rooted
-// Linux host: a wireless CarPlay receiver that streams video/audio to the
+// Linux host: a wireless CarPlay receiver that streams video to the
 // car's browser over HTTP(S)/WebSocket, with root-based Tesla compatibility
 // routing, power-save standby radio control and DNSPod certificate renewal.
 package main
@@ -122,7 +122,6 @@ func main() {
 	airCfg.DeviceName = *deviceName
 	airCfg.Model = *deviceName
 	airCfg.Hevc = cfg.HEVCEnabled
-	airCfg.AudioEnabled = !cfg.AudioDisabled
 	airCfg.Main.WidthPixels = displayW
 	airCfg.Main.HeightPixels = displayH
 	airCfg.Main.MaxFPS = cfg.DisplayFPS
@@ -136,7 +135,6 @@ func main() {
 
 	// ---- Web session ----------------------------------------------------
 	webSession := web.NewSession(nil, displayW, displayH)
-	webSession.Audio().Configure(true)
 	sink := controller.NewSink(webSession)
 
 	uplink := radio.NewUplink()

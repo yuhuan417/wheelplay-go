@@ -34,34 +34,30 @@ func (i Insets) IsZero() bool {
 
 // Config is the accessory configuration for one AirPlay listener.
 type Config struct {
-	Port             int    // RTSP control port, default 7000
-	DeviceName       string // mDNS name
-	Model            string
-	Manufacturer     string
-	DeviceID         string // MAC-like AirPlay device id
-	BtMac            string // Bluetooth MAC advertised to the phone
-	SourceVersion    string // CarPlay source version, e.g. "950.7.1"
-	Hevc             bool
-	AudioEnabled     bool
-	Entertainment48k bool // media stream runs at 48 kHz instead of 44.1 kHz
-	Main             Display
-	Cluster          *Display
-	RightHandDrive   bool
-	HideTopBar       bool
-	HideBottomBar    bool
+	Port           int    // RTSP control port, default 7000
+	DeviceName     string // mDNS name
+	Model          string
+	Manufacturer   string
+	DeviceID       string // MAC-like AirPlay device id
+	BtMac          string // Bluetooth MAC advertised to the phone
+	SourceVersion  string // CarPlay source version, e.g. "950.7.1"
+	Hevc           bool
+	Main           Display
+	Cluster        *Display
+	RightHandDrive bool
+	HideTopBar     bool
+	HideBottomBar  bool
 }
 
 // DefaultConfig returns a 1280×720 main display configuration.
 func DefaultConfig(deviceID string) Config {
 	return Config{
-		Port:             7000,
-		DeviceName:       "WheelPlay",
-		Model:            "WheelPlay",
-		Manufacturer:     "NIO",
-		DeviceID:         deviceID,
-		SourceVersion:    "950.7.1",
-		AudioEnabled:     true,
-		Entertainment48k: true,
+		Port:          7000,
+		DeviceName:    "WheelPlay",
+		Model:         "WheelPlay",
+		Manufacturer:  "NIO",
+		DeviceID:      deviceID,
+		SourceVersion: "950.7.1",
 		Main: Display{
 			UUID:             MainDisplayUUID,
 			Type:             110,

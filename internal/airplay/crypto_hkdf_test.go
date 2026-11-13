@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestDeriveKeyReturnsHKDFOutput(t *testing.T) {
+func TestDeriveDataStreamKeyReturnsHKDFOutput(t *testing.T) {
 	shared := []byte("pair-setup shared secret")
 	salt := []byte("Pair-Setup-Encrypt-Salt")
 	info := "Pair-Setup-Encrypt-Info"
@@ -28,7 +28,7 @@ func TestDeriveKeyReturnsHKDFOutput(t *testing.T) {
 	}
 }
 
-func TestDerive32ReturnsHKDFOutput(t *testing.T) {
+func TestDeriveKeyReturnsHKDFOutput(t *testing.T) {
 	shared := []byte("pair-verify shared secret")
 	salt := "DataStream-Salt12345"
 	info := "DataStream-Output-Encryption-Key"
@@ -41,12 +41,12 @@ func TestDerive32ReturnsHKDFOutput(t *testing.T) {
 	_, _ = blockMAC.Write([]byte{1})
 	want := blockMAC.Sum(nil)[:32]
 
-	got, err := derive32(shared, salt, info)
+	got, err := DeriveKey(shared, salt, info)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !hmac.Equal(got, want) {
-		t.Fatalf("derive32 returned %x, want HKDF output %x", got, want)
+		t.Fatalf("DeriveKey returned %x, want HKDF output %x", got, want)
 	}
 }
 

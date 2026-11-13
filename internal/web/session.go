@@ -35,7 +35,6 @@ const (
 type Session struct {
 	hooks SessionHooks
 	touch *TouchLease
-	audio *AudioBridge
 	video *VideoSource
 
 	mu          sync.Mutex
@@ -67,8 +66,7 @@ type Session struct {
 	sender         *StreamSender
 }
 
-// SetSender records the current viewer's stream sender (the sink pushes
-// audio/video through it).
+// SetSender records the current viewer's stream sender.
 func (s *Session) SetSender(sender *StreamSender) {
 	s.mu.Lock()
 	s.sender = sender
@@ -115,15 +113,6 @@ func NewSession(hooks SessionHooks, displayWidth, displayHeight int) *Session {
 		}
 		return current.SendTouch(contacts)
 	})
-	s.audio = NewAudioBridge()
-	s.audio.SetCallbacks(func(playback, _ bool) {
-		if sender := s.CurrentSender(); sender != nil {
-			if !playback {
-				sender.ClearAudio()
-			}
-			sender.ControlJSON(s.audio.RouteMessage())
-		}
-	})
 	s.video = NewVideoSource(displayWidth, displayHeight)
 	s.video.SetRecovery(airplayStreamType, func(bool) {
 		if current := s.hooksSnapshot(); current != nil {
@@ -138,9 +127,6 @@ const airplayStreamType = 110
 
 // Touch exposes the lease.
 func (s *Session) Touch() *TouchLease { return s.touch }
-
-// Audio exposes the bridge.
-func (s *Session) Audio() *AudioBridge { return s.audio }
 
 // Video exposes the source.
 func (s *Session) Video() *VideoSource { return s.video }

@@ -223,16 +223,9 @@ func (s *Server) registerViewer(client *browserClient) {
 			client.disconnect("连接已关闭")
 		},
 	)
-	if !session.Audio().Attach(client, s.secure) {
-		client.disconnect("已有车机连接")
-		return
-	}
 	session.AddViewer(client)
 	session.SetSender(client.sender)
 
-	// Announce the audio route and start the loops.
-	route, _ := json.Marshal(session.Audio().RouteMessage())
-	client.sender.Control(CtrlOther, route, false)
 	go client.writeLoop()
 	go client.readLoop()
 	s.startWatchdog(client)
@@ -317,19 +310,6 @@ func (c *browserClient) handleText(data []byte) bool {
 	case "ping":
 		status, _ := json.Marshal(session.StatusPayload(c.server.secure, sender))
 		sender.Control(CtrlStatus, status, false)
-	case "audio-ready":
-		playback, _ := msg["playback"].(bool)
-		if !playback {
-			sender.ClearAudio()
-		}
-		session.Audio().Ready(c, playback)
-	case "audio-ack":
-		seq, ok := toUint64(msg["sequence"])
-		if !ok || seq < 0 || seq > 0xFFFFFFFF {
-			c.disconnect("无效的控制消息")
-			return false
-		}
-		sender.AcknowledgeAudio(uint32(seq))
 	case "phone-connect":
 		reply, _ := json.Marshal(map[string]any{
 			"type":    "phone-connect-result",
@@ -383,10 +363,6 @@ func (c *browserClient) handleText(data []byte) bool {
 	case "webcodecs-report":
 		if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 4096 {
 			log.Printf("browser video report remote=%s detail=%s", c.remote, detail)
-		}
-	case "audio-report":
-		if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 1024 {
-			log.Printf("browser audio report remote=%s detail=%s", c.remote, detail)
 		}
 	case "webcodecs-unsupported":
 		reason, _ := msg["reason"].(string)
@@ -462,9 +438,7 @@ func (c *browserClient) writeLoop() {
 			return
 		}
 		if binaryFrame {
-			if _, err := ParseWPA1(payload); err == nil {
-				c.sender.WebCodecs().addFrame()
-			} else if frame, err := ParseWVC1Frame(payload); err == nil {
+			if frame, err := ParseWVC1Frame(payload); err == nil {
 				c.sender.WebCodecs().addFrame()
 				videoFrames++
 				if videoFrames == 1 || videoFrames%150 == 0 {
@@ -490,7 +464,6 @@ func (c *browserClient) disconnect(reason string) {
 		c.sender.Close()
 	}
 	c.server.session.Video().Detach(c)
-	c.server.session.Audio().Detach(c)
 	c.server.session.Touch().Drop(c)
 	c.server.session.RemoveViewer(c)
 	c.server.session.SetSender(nil)

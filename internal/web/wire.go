@@ -1,5 +1,5 @@
 // Package web implements the browser-facing LAN server: HTTP/HTTPS static
-// assets, the /stream WebSocket protocol v1, touch leasing, audio bridging
+// assets, the /stream WebSocket protocol v1, touch leasing,
 // and WebCodecs wire framing. It is a Go port of WheelPlay's common/web
 // Kotlin sources.
 package web
@@ -7,14 +7,11 @@ package web
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
-	"time"
 )
 
 // Binary frame magics (all little-endian u32 at offset 0).
 const (
 	magicWVC1 = 0x31435657 // video (WebCodecs)
-	magicWPA1 = 0x31415057 // audio downlink
 )
 
 // WVC1 config message (WebCodecsWire.kt CONFIG_HEADER_BYTES = 20):
@@ -115,88 +112,6 @@ func ParseWVC1Frame(buf []byte) (*WVC1Frame, error) {
 		PtsUs:      binary.LittleEndian.Uint64(buf[8:]),
 		Payload:    buf[wvc1FrameHeader:],
 	}, nil
-}
-
-// WPA1 audio downlink packet (BrowserAudioBridge.kt Route.output):
-//
-//	0 u32 magic | 4 u32 stream | 8 u32 sampleRate | 12 u16 channels
-//	14 u16 flags (bit0 = media) | 16 u32 sequence | 20.. int16 LE PCM
-const wpa1Header = 20
-
-// WPA1 flag: media stream.
-const wpa1FlagMedia = 1
-
-// BuildWPA1 encodes a downlink audio packet.
-func BuildWPA1(stream uint32, sampleRate int, channels int, media bool, sequence uint32, pcm []byte) ([]byte, error) {
-	if channels < 1 || channels > 2 {
-		return nil, fmt.Errorf("wpa1: channels %d out of range", channels)
-	}
-	if sampleRate < 8000 || sampleRate > 96000 {
-		return nil, fmt.Errorf("wpa1: sample rate %d out of range", sampleRate)
-	}
-	if len(pcm) == 0 || len(pcm)%(channels*2) != 0 {
-		return nil, errors.New("wpa1: pcm length must be a multiple of channels*2")
-	}
-	out := make([]byte, wpa1Header, wpa1Header+len(pcm))
-	binary.LittleEndian.PutUint32(out[0:], magicWPA1)
-	binary.LittleEndian.PutUint32(out[4:], stream)
-	binary.LittleEndian.PutUint32(out[8:], uint32(sampleRate))
-	binary.LittleEndian.PutUint16(out[12:], uint16(channels))
-	var flags uint16
-	if media {
-		flags = wpa1FlagMedia
-	}
-	binary.LittleEndian.PutUint16(out[14:], flags)
-	binary.LittleEndian.PutUint32(out[16:], sequence)
-	return append(out, pcm...), nil
-}
-
-// WPA1Packet is a parsed audio packet.
-type WPA1Packet struct {
-	Stream     uint32
-	SampleRate int
-	Channels   int
-	Media      bool
-	Sequence   uint32
-	PCM        []byte
-}
-
-// DurationMillis computes the PCM duration.
-func (p *WPA1Packet) DurationMillis() int {
-	return len(p.PCM) * 1000 / (p.SampleRate * p.Channels * 2)
-}
-
-// Duration is the exact PCM duration used for queue budgets.
-func (p *WPA1Packet) Duration() time.Duration {
-	return time.Duration(len(p.PCM)) * time.Second / time.Duration(p.SampleRate*p.Channels*2)
-}
-
-// ParseWPA1 decodes an audio packet; non-conforming packets return an error.
-func ParseWPA1(buf []byte) (*WPA1Packet, error) {
-	if len(buf) < wpa1Header+2 {
-		return nil, errors.New("wpa1: packet too short")
-	}
-	if binary.LittleEndian.Uint32(buf[0:]) != magicWPA1 {
-		return nil, errors.New("wpa1: bad magic")
-	}
-	p := &WPA1Packet{
-		Stream:     binary.LittleEndian.Uint32(buf[4:]),
-		SampleRate: int(binary.LittleEndian.Uint32(buf[8:])),
-		Channels:   int(binary.LittleEndian.Uint16(buf[12:])),
-		Media:      binary.LittleEndian.Uint16(buf[14:])&wpa1FlagMedia != 0,
-		Sequence:   binary.LittleEndian.Uint32(buf[16:]),
-		PCM:        buf[wpa1Header:],
-	}
-	if p.SampleRate < 8000 || p.SampleRate > 96000 {
-		return nil, errors.New("wpa1: sample rate out of range")
-	}
-	if p.Channels < 1 || p.Channels > 2 {
-		return nil, errors.New("wpa1: channels out of range")
-	}
-	if len(p.PCM)%(p.Channels*2) != 0 {
-		return nil, errors.New("wpa1: pcm length mismatch")
-	}
-	return p, nil
 }
 
 // AvcParameterSets extracts the SPS/PPS from an avcC record

@@ -48,10 +48,6 @@ type Config struct {
 	HideBottomBar            bool              `json:"hideBottomBar"`
 	RightHandDrive           bool              `json:"rightHandDrive"`
 
-	// Audio.
-	AudioDisabled     bool `json:"audioDisabled"`
-	MediaBufferMillis int  `json:"mediaBufferMillis"` // {300,500,1000}
-
 	// Hotspot / wireless connection.
 	ManualHotspotSSID       string `json:"manualHotspotSsid"`
 	ManualHotspotPassphrase string `json:"manualHotspotPassphrase"`
@@ -137,19 +133,6 @@ func SanitizeUIScale(percent int) int {
 	return 100
 }
 
-// MediaBufferPresets are the allowed media buffering choices.
-var MediaBufferPresets = []int{300, 500, 1000}
-
-// SanitizeMediaBuffer rejects values outside the presets.
-func SanitizeMediaBuffer(millis int) int {
-	for _, p := range MediaBufferPresets {
-		if p == millis {
-			return millis
-		}
-	}
-	return 300
-}
-
 // Default returns the documented defaults.
 func Default() Config {
 	return Config{
@@ -161,8 +144,6 @@ func Default() Config {
 		SafeAreaDrawOutside:    true,
 		HideTopBar:             true,
 		HideBottomBar:          true,
-		AudioDisabled:          false,
-		MediaBufferMillis:      300,
 		ManualHotspotChannel:   0,
 		CarPlayAppearance:      AppearanceDay,
 		BrowserOfflinePolicy:   OfflineKeep,
@@ -206,7 +187,6 @@ func (c *Config) normalize() {
 	c.UIScalePercent = SanitizeUIScale(c.UIScalePercent)
 	c.DisplayFPS = sanitizeFPS(c.DisplayFPS)
 	c.DisplayWidthPhysicalMM = sanitizePhysicalMM(c.DisplayWidthPhysicalMM)
-	c.MediaBufferMillis = SanitizeMediaBuffer(c.MediaBufferMillis)
 	if c.DisplayLastWidth != 0 || c.DisplayLastHeight != 0 {
 		if !IsUsableDisplaySize(c.DisplayLastWidth, c.DisplayLastHeight) {
 			c.DisplayLastWidth, c.DisplayLastHeight = 0, 0

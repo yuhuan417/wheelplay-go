@@ -15,27 +15,25 @@ export function createControlOutbox(socket, {
 } = {}) {
   const touches = [];
   const signals = [];
-  let audioAck = null, audioReady = null, ping = null, viewport = null, timer = null, blockedSince = null, closed = false;
+  let ping = null, viewport = null, timer = null, blockedSince = null, closed = false;
   const close = () => {
     closed = true; cancel(timer); timer = null;
-    audioAck = null; audioReady = null; ping = null; viewport = null; touches.length = 0; signals.length = 0;
+    ping = null; viewport = null; touches.length = 0; signals.length = 0;
   };
   const fail = () => { close(); onFailure(); };
   const flush = () => {
     if (closed) return;
     if (socket.readyState !== 1) { close(); return; }
     try {
-      while ((audioAck || audioReady || touches.length || signals.length || viewport || ping) && socket.bufferedAmount < 8192) {
-        if (audioAck) { socket.send(audioAck); audioAck = null; }
-        else if (audioReady) { socket.send(audioReady); audioReady = null; }
-        else if (touches.length) { socket.send(touches[0].json); touches.shift(); }
+      while ((touches.length || signals.length || viewport || ping) && socket.bufferedAmount < 8192) {
+        if (touches.length) { socket.send(touches[0].json); touches.shift(); }
         else if (signals.length) { socket.send(signals[0]); signals.shift(); }
         else if (viewport) { socket.send(viewport); viewport = null; }
         else { socket.send(ping); ping = null; }
         blockedSince = null;
       }
     } catch (_) { fail(); return; }
-    if (audioAck || audioReady || touches.length || signals.length || viewport || ping) {
+    if (touches.length || signals.length || viewport || ping) {
       if (blockedSince === null) blockedSince = now();
       if (now() - blockedSince >= 1500) { fail(); return; }
       if (timer === null) timer = schedule(() => { timer = null; flush(); }, 10);
@@ -50,9 +48,7 @@ export function createControlOutbox(socket, {
       if (data.type === 'ping') ping = PING_JSON;
       else {
         const json = JSON.stringify(data);
-        if (data.type === 'audio-ack') audioAck = json;
-        else if (data.type === 'audio-ready') audioReady = json;
-        else if (data.type === 'viewport') viewport = json;
+        if (data.type === 'viewport') viewport = json;
         else if (data.type === 'touch') {
           const tail = touches[touches.length - 1];
           // Only consecutive moves may be replaced; never cross a down/up/release boundary.
@@ -60,7 +56,7 @@ export function createControlOutbox(socket, {
           else if (touches.length < 64) touches.push({ kind, json });
           else { fail(); return false; }
         } else if (['webcodecs-start', 'webcodecs-ready', 'webcodecs-keyframe',
-          'webcodecs-fallback', 'webcodecs-unsupported', 'webcodecs-report', 'audio-report', 'phone-connect'].includes(data.type)) {
+          'webcodecs-fallback', 'webcodecs-unsupported', 'webcodecs-report', 'phone-connect'].includes(data.type)) {
           if (signals.length >= 8 || json.length > 32768) { fail(); return false; }
           signals.push(json);
         } else return false;
@@ -73,8 +69,7 @@ export function createControlOutbox(socket, {
 }
 
 // The phone forwards CarPlay's H.264/H.265 NAL units over the control WebSocket and the
-// browser decodes them with WebCodecs. The payload shares the socket with audio and control
-// messages. WebCodecs is only exposed in a secure context, so video requires HTTPS.
+// browser decodes them with WebCodecs. WebCodecs is only exposed in a secure context, so video requires HTTPS.
 export const WEBCODECS_VIDEO_MAGIC = 0x31435657; // "WVC1"
 
 /** Converts Annex B NAL units to the 4-byte length framing WebCodecs uses with avcC/hvcC. */
@@ -383,25 +378,11 @@ export function createWebCodecsReceiver(canvas, {
     get width() { return width; }, get height() { return height; } };
 }
 
-import { createBrowserAudio } from './browser-audio.js';
-
 if (typeof document !== 'undefined') {
   const $ = id => document.getElementById(id);
   const wcCanvas = $('wc-canvas');
   const display = $('display');
   const touchSurface = $('touch-surface');
-  const audioOutputPreference = 'wheelplay.audioOutputMode';
-  const audioOutputRadios = [...document.querySelectorAll('input[name="audio-output-mode"]')];
-  let audioOutputMode = 'browser';
-  try {
-    if (window.localStorage.getItem(audioOutputPreference) === 'bluetooth') audioOutputMode = 'bluetooth';
-  } catch (_) {}
-  for (const radio of audioOutputRadios) radio.checked = radio.value === audioOutputMode;
-  function updateAudioOutputNote() {
-    $('audio-output-note').textContent = audioOutputMode === 'bluetooth'
-      ? '浏览器不播放 CarPlay 音频；请在 iPhone 的音频输出中选择已配对的车机蓝牙设备。'
-      : 'CarPlay 下行音频由此浏览器播放。';
-  }
   // Read-only diagnostic snapshots; counters never include video payloads.
   const performanceStats = { source: null, transport: null };
   Object.defineProperty(window, 'wheelplayStats', { configurable: true, get: () => JSON.parse(JSON.stringify(performanceStats)) });
@@ -413,7 +394,6 @@ if (typeof document !== 'undefined') {
   let socket = null, stopped = true, retry = null, attempts = 0;
   let width = 1280, height = 720, live = false, lastFrame = 0, lastStatus = 0;
   let heartbeat = null, moveRaf = null, moveDirty = false, moveGeneration = 0, outbox = null;
-  let lastAudioReport = 0;
   let viewportReportTimer = null, lastViewportSignature = '';
   const hideToolbarOption = $('hide-toolbar');
   const hideToolbarPreference = 'wheelplay.hideToolbar';
@@ -423,27 +403,6 @@ if (typeof document !== 'undefined') {
   });
   const pointers = new Map();
   const send = (data, kind) => outbox ? outbox.send(data, kind) : false;
-  const browserAudio = createBrowserAudio({
-    send,
-    sendBinary: packet => {
-      if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 8192) return false;
-      try { socket.send(packet); return true; } catch (_) { return false; }
-    },
-    onState: ({ error }) => {
-      $('audio-message').textContent = error;
-      $('audio-message').hidden = !error || !paired;
-    },
-  });
-  browserAudio.setOutputMode(audioOutputMode);
-  updateAudioOutputNote();
-  for (const radio of audioOutputRadios) radio.addEventListener('change', () => {
-    if (!radio.checked) return;
-    audioOutputMode = radio.value === 'bluetooth' ? 'bluetooth' : 'browser';
-    try { window.localStorage.setItem(audioOutputPreference, audioOutputMode); } catch (_) {}
-    browserAudio.setOutputMode(audioOutputMode);
-    updateAudioOutputNote();
-  });
-  document.addEventListener('pointerdown', () => browserAudio.unlock(), { capture: true });
   $('secure-setup').addEventListener('toggle', async () => {
     if (!$('secure-setup').open) return;
     $('https-entry').removeAttribute('href');
@@ -585,9 +544,7 @@ if (typeof document !== 'undefined') {
     clearTimeout(retry); clearInterval(heartbeat);
     if (socket) { const old = socket; socket = null; old.close(); }
     cleanupVideoTransports(); setLive(false);
-    browserAudio.close(); $('audio-message').hidden = true;
     $('topbar').hidden = false; $('pairing').hidden = false; $('display').hidden = true;
-    audioOutputRadios.forEach(radio => { radio.disabled = false; });
     invalidateDisplayRect();
     $('disconnect').hidden = true; $('connect').disabled = false;
     $('status').textContent = '已断开';
@@ -609,7 +566,6 @@ if (typeof document !== 'undefined') {
         cancelMove(); pointers.clear(); setLive(false); ws.close();
       } });
       attempts = 0; lastStatus = Date.now();
-      browserAudio.attach();
       cleanupVideoTransports();
       webCodecs = createWebCodecsReceiver(wcCanvas, { send,
         onReady: () => {
@@ -635,7 +591,6 @@ if (typeof document !== 'undefined') {
       $('phone-connect').disabled = false;
       $('phone-connect-message').textContent = '请保持 Android 上的 WheelPlay 在前台；点击连接 iPhone，按提示完成授权。';
       $('pairing').hidden = true; $('display').hidden = false; $('disconnect').hidden = false;
-      audioOutputRadios.forEach(radio => { radio.disabled = true; });
       $('topbar').hidden = false;
       lastViewportSignature = '';
       scheduleViewportReport();
@@ -645,10 +600,6 @@ if (typeof document !== 'undefined') {
       heartbeat = setInterval(() => {
         if (Date.now() - lastStatus > 6000) { ws.close(); return; }
         send({ type: 'ping' });
-        if (Date.now() - lastAudioReport >= 5000) {
-          lastAudioReport = Date.now();
-          send({ type: 'audio-report', detail: browserAudio.stats() });
-        }
         if (pointers.size) send({ type: 'touch', contacts: contacts() }, 'move');
       }, 400);
     };
@@ -656,7 +607,6 @@ if (typeof document !== 'undefined') {
       if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
       if (typeof event.data === 'string') {
         const data = JSON.parse(event.data);
-        if (browserAudio.control(data)) return;
         if (data.type === 'webcodecs-stop') {
           webCodecsRequested = false;
           if (webCodecs) webCodecs.close();
@@ -728,7 +678,6 @@ if (typeof document !== 'undefined') {
         }
         return;
       }
-      if (browserAudio.receive(event.data)) return;
       if (webCodecs && webCodecs.receive(event.data)) return;
       // WebCodecs is the only binary video transport; unmatched payloads are ignored.
     };
@@ -738,7 +687,6 @@ if (typeof document !== 'undefined') {
       if (outbox) { outbox.close(); outbox = null; }
       cancelMove();
       socket = null; pointers.clear(); clearInterval(heartbeat); cleanupVideoTransports(); setLive(false);
-      browserAudio.close(); $('audio-message').hidden = true;
       if (stopped) return;
       if (++attempts > 8) {
         disconnect(); $('status').textContent = '连接未成功';
@@ -754,7 +702,6 @@ if (typeof document !== 'undefined') {
   }
   $('connect-form').addEventListener('submit', event => {
     event.preventDefault();
-    void browserAudio.preparePlayback();
     $('connect').disabled = true; $('message').textContent = '';
     stopped = false; attempts = 0; connect();
   });

@@ -12,11 +12,11 @@ Android APK 的 Go 移植版，位于独立目录 `~/wheelplay-go`，协议实�
 
 | APK 功能 | 本工程 | 说明 |
 |---|---|---|
-| 无线 CarPlay 接收（AirPlay RTSP、配对、事件通道） | `internal/airplay` | RTSP 服务、bplist、SRP6a/PairSetup/PairVerify、MFiSAP /auth-setup、ChaCha20-Poly1305 控制/事件/屏幕加密、屏幕 128 字节帧头、音频 RTP、NTP 时钟、iAP2 隧道（type 130）、HID 触摸/旋钮/媒体/电话、`/info` 能力 plist |
+| 无线 CarPlay 接收（AirPlay RTSP、配对、事件通道） | `internal/airplay` | RTSP 服务、bplist、SRP6a/PairSetup/PairVerify、MFiSAP /auth-setup、ChaCha20-Poly1305 控制/事件/屏幕加密、屏幕 128 字节帧头、NTP 时钟、iAP2 隧道（type 130）、HID 触摸/旋钮/媒体/电话、`/info` 能力 plist |
 | mDNS 发布与手机发现 | `internal/airplay/bonjour.go` | `_airplay._tcp` 发布（miekg/dns），`_carplay-ctrl._tcp` 发现 + HTTP 探测 |
 | iAP2 链路与无线控制 | `internal/iap2` | 链路层（marker/SYN/ACK/重传，协商完成后忽略重复 SYN）、CSM 0x4040 帧、识别 0x1D01、0x5703（含 AP BSSID，3 s 内未收到 0x5702 会主动补发）/0x4301、解析 0x4300 的 wired/wireless 可用性、MFi 0xAA00–0xAA06、订阅 0x5000/0x5200/0xAE00/0x4157/0x4154 |
-| 车机浏览器串流（协议 v1） | `internal/web` + `internal/web/assets` | `/stream` WebSocket：WVC1 视频、WPA1 下行音频、ping/status、触摸双槽位、同源 403、busy 单控制器、WebCodecs（仅 HTTPS）、音频 ACK 背压（4 在途/128 上限/预算丢弃）、1500 ms 触摸超时、6 s 看门狗 |
-| 浏览器音频输出 | `internal/web` + `internal/controller/sink.go` | 解码 PCM→WPA1（LPCM 字节序翻转；AAC 经 ffmpeg 解码）；Tesla 页面不采集或上行麦克风音频 |
+| 车机浏览器串流（协议 v1） | `internal/web` + `internal/web/assets` | `/stream` WebSocket：WVC1 视频、ping/status、触摸双槽位、同源 403、busy 单控制器、WebCodecs（仅 HTTPS）、1500 ms 触摸超时、6 s 看门狗 |
+| 音频路由 | `internal/airplay/infoplist.go` | 不声明 CarPlay 音频输出能力；iPhone 音频留在 iPhone 自身或其蓝牙设备，不解码或转发到浏览器 |
 | Tesla 兼容（Root 热点路由） | `internal/rootnet` | `/32` 加到 lo、priority 9000 规则、iptables DNAT 80/443→监听端口、事务 shell（EXIT trap 逆序回滚、`WHEELPLAY_*` 标记）、端口占用预检 |
 | Wi-Fi 联网检测应答 | `internal/probe` + `internal/rootnet` + `internal/web` | 8 个探测名（3 个 ConnMan + baidu/qq/tesla + `connectivitycheck.gstatic.com`）：HTTP 按 Host 应答（46 字节 ConnMan 页 + `X-ConnMan-Status`/`X-Cache`，其余 `online` 页，Chromium `/generate_204` 空 204）；DNS :15353 有上行时转发真实解析（5 s 缓存），失败/无上行返回共享地址；由 dnsmasq 只把这 8 个名字转给 :15353 |
 | 省电待机/通电唤醒 | `internal/radio` | 待机关闭 Wi-Fi/热点/蓝牙，关射频前记录唤醒代次（中途唤醒则中止并恢复射频）；`--power-watch`（opt-in，AP 由 systemd 管理时不要开）断电 20 s 后才待机；唤醒两段式：先 Wi-Fi+蓝牙 → 等 STA 关联（≤10 s）→ 再启动热点 |

@@ -1,6 +1,6 @@
 // Package airplay implements the AirPlay/CarPlay receiver protocol: RTSP
 // control, pair-verify/pair-setup, encrypted event/control channels, screen
-// and audio streams, the iAP2 tunnel transport, HID reports and the NTP clock.
+// and screen streams, the iAP2 tunnel transport, HID reports and the NTP clock.
 // It is a Go port of WheelPlay's shared/airplay Kotlin sources.
 package airplay
 

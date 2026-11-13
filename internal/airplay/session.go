@@ -264,8 +264,7 @@ func (s *Session) handleSetup(req *Request) bool {
 			continue
 		}
 		streamType := int(entry.Uint("type"))
-		s.logger(fmt.Sprintf("airplay setup stream type=%d audioType=%q audioFormat=0x%x",
-			streamType, entry.String("audioType"), entry.Uint("audioFormat")))
+		s.logger(fmt.Sprintf("airplay setup stream type=%d", streamType))
 		switch streamType {
 		case StreamScreenMain, StreamScreenCluster:
 			port, ok2 := s.media.OnScreen(s, streamType, entry)
@@ -283,12 +282,7 @@ func (s *Session) handleSetup(req *Request) bool {
 			rd.Set("dataPort", uint64(port))
 			respStreams = append(respStreams, rd)
 		case StreamAudioMain, StreamAudioAlt, StreamAudioHQ:
-			resp, ok2 := s.media.OnAudio(s, streamType, entry)
-			if !ok2 {
-				s.writeResponse(req, 500, "")
-				return true
-			}
-			respStreams = append(respStreams, resp)
+			s.logger(fmt.Sprintf("airplay ignored unsupported audio stream type=%d", streamType))
 		case StreamData:
 			resp, ok2 := s.media.OnDataStream(s, entry)
 			if !ok2 {
@@ -771,11 +765,7 @@ func (s *Session) handleInfo(req *Request) {
 		s.writeResponse(req, 500, "")
 		return
 	}
-	formats := 0
-	if s.cfg.AudioEnabled {
-		formats = len(buildAudioFormats(s.cfg))
-	}
-	s.logger(fmt.Sprintf("airplay /info audioEnabled=%t audioFormats=%d", s.cfg.AudioEnabled, formats))
+	s.logger("airplay /info audioEnabled=false audioFormats=0")
 	s.writeResponse(req, 200, ContentTypeBinaryPlist, out)
 }
 
@@ -796,17 +786,7 @@ func (s *Session) handleCommand(req *Request) {
 }
 
 func (s *Session) handleFeedback(req *Request) {
-	feedback := s.media.OnFeedback(s)
-	if feedback == nil {
-		s.writeResponse(req, 200, "")
-		return
-	}
-	out, err := bplist.Encode(feedback)
-	if err != nil {
-		s.writeResponse(req, 500, "")
-		return
-	}
-	s.writeResponse(req, 200, ContentTypeBinaryPlist, out)
+	s.writeResponse(req, 200, "")
 }
 
 // EventReady reports whether the event channel is established.

@@ -10,10 +10,10 @@ import (
 // insertion order as the Kotlin encoder.
 
 const (
-	carplayFeatures      = uint64(0x615653aee2)
-	carplayAudioFeatures = uint64(0x10004540a00)
-	displayFeatureKnobs  = 0x02
-	displayFeatureTouch  = 0x08
+	carplayFeatures        = uint64(0x615653aee2)
+	carplayFeaturesNoAudio = carplayFeatures &^ uint64(0x10004540a00)
+	displayFeatureKnobs    = 0x02
+	displayFeatureTouch    = 0x08
 )
 
 // Feature constants for resource entries.
@@ -26,11 +26,7 @@ const (
 func BuildInfoPlist(cfg *Config) ([]byte, error) {
 	d := bplist.NewDict()
 	d.Set("sourceVersion", cfg.SourceVersion)
-	features := carplayFeatures
-	if !cfg.AudioEnabled {
-		features &= ^carplayAudioFeatures
-	}
-	d.Set("features", features)
+	d.Set("features", carplayFeaturesNoAudio)
 	d.Set("statusFlags", uint64(4))
 	d.Set("model", cfg.Model)
 	d.Set("manufacturer", cfg.Manufacturer)
@@ -41,10 +37,6 @@ func BuildInfoPlist(cfg *Config) ([]byte, error) {
 	d.Set("keepAliveLowPower", false)
 	d.Set("keepAliveSendStatsAsBody", false)
 	d.Set("modes", buildModes())
-	if cfg.AudioEnabled {
-		d.Set("audioLatencies", buildAudioLatencies())
-		d.Set("audioFormats", buildAudioFormats(cfg))
-	}
 	d.Set("extendedFeatures", []any{"vocoderInfo", "enhancedRequestCarUI"})
 
 	displays := []any{buildDisplay(&cfg.Main)}
@@ -86,75 +78,6 @@ func buildModes() *bplist.Dict {
 	modes.Set("resources", resources)
 	modes.Set("appStates", appStates)
 	return modes
-}
-
-func latencyEntry(typ int, audioType string) *bplist.Dict {
-	e := bplist.NewDict()
-	e.Set("type", uint64(typ))
-	e.Set("inputLatencyMicros", uint64(0))
-	e.Set("outputLatencyMicros", uint64(0))
-	if audioType != "" {
-		e.Set("audioType", audioType)
-	}
-	return e
-}
-
-func buildAudioLatencies() []any {
-	return []any{
-		latencyEntry(100, ""), latencyEntry(100, "default"), latencyEntry(100, "media"),
-		latencyEntry(100, "telephony"), latencyEntry(100, "speechRecognition"), latencyEntry(100, "alert"),
-		latencyEntry(101, ""), latencyEntry(101, "default"), latencyEntry(102, "default"),
-	}
-}
-
-// Audio format bit flags (AirPlayInfoPlist.kt).
-const (
-	pcmVoiceMask    = 0x3fc
-	pcmMonoBase     = 0x154
-	pcmMono48kExtra = 0x4000
-	pcmMono44kExtra = 0x400
-	pcmStereo48k    = 0xc000
-	pcmStereo44k    = 0xc00
-	aacLc48k        = 0x800000
-	aacLc44k        = 0x400000
-	opusFormats     = 0x70000000
-)
-
-func buildAudioFormats(cfg *Config) []any {
-	is48 := cfg.Entertainment48k
-	pcmVoice := uint64(pcmVoiceMask)
-	pcm := pcmVoice
-	pcmMono := uint64(pcmMonoBase)
-	if is48 {
-		pcm |= pcmStereo48k
-		pcmMono |= pcmMono48kExtra
-	} else {
-		pcm |= pcmStereo44k
-		pcmMono |= pcmMono44kExtra
-	}
-	aacLc := uint64(aacLc44k)
-	if is48 {
-		aacLc = aacLc48k
-	}
-	entry := func(typ int, audioType string, output uint64) *bplist.Dict {
-		e := bplist.NewDict()
-		e.Set("type", uint64(typ))
-		e.Set("audioType", audioType)
-		e.Set("audioOutputFormats", output)
-		return e
-	}
-	out := []any{
-		entry(100, "compatibility", pcm),
-		entry(101, "compatibility", pcm),
-		entry(100, "default", pcm|opusFormats),
-		entry(100, "alert", pcm|opusFormats),
-		entry(100, "media", pcm),
-		entry(100, "telephony", pcmMono|opusFormats),
-		entry(100, "speechRecognition", pcmMono|opusFormats),
-		entry(101, "default", pcm|opusFormats),
-		entry(102, "media", aacLc),
-	}
-	return out
 }
 
 func buildDisplay(d *Display) *bplist.Dict {

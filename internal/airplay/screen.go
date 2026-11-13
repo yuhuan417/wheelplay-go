@@ -64,7 +64,7 @@ type ScreenStream struct {
 // DataStreamKey derives the screen/audio decrypt key from the pair-verify
 // shared secret: HKDF-SHA512(shared, "DataStream-Salt<id>", output key).
 func DataStreamKey(shared []byte, connectionID string) ([]byte, error) {
-	return derive32(shared, DataStreamSalt+connectionID, DataStreamOutputKey)
+	return DeriveKey(shared, DataStreamSalt+connectionID, DataStreamOutputKey)
 }
 
 // NewScreenStream wraps an accepted connection.

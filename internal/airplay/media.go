@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"wheelplay-go/internal/bplist"
 )
@@ -18,20 +17,13 @@ type MediaSink interface {
 	OnVideoFrame(streamType int, frame *ScreenFrame)
 	// OnScreenStreamActive reports whether the screen stream is usable.
 	OnScreenStreamActive(streamType int, active bool)
-	// OnAudioStarted fires on the first decrypted audio packet.
-	OnAudioStarted(streamType int, format AudioFormat, firstSample uint32)
-	// OnAudioRtp delivers each decrypted RTP packet (header + payload).
-	OnAudioRtp(streamType int, format AudioFormat, packet []byte, sample uint32)
-	OnAudioStopped(streamType int)
 }
 
 // MediaHandler is negotiated by the RTSP session for each SETUP
 // (AirPlayMediaHandler.kt).
 type MediaHandler interface {
 	OnScreen(s *Session, streamType int, params *bplist.Dict) (dataPort int, ok bool)
-	OnAudio(s *Session, streamType int, params *bplist.Dict) (resp *bplist.Dict, ok bool)
 	OnDataStream(s *Session, params *bplist.Dict) (resp *bplist.Dict, ok bool)
-	OnFeedback(s *Session) *bplist.Dict
 	OnTeardown(s *Session, streamType int)
 	OnSessionClosed(s *Session)
 	OnSetupResponseSent(s *Session)
@@ -53,28 +45,11 @@ type MediaEngine struct {
 	mu         sync.Mutex
 	streams    map[string]closer
 	pendingIap map[string]*tunnelEntry
-	audioMeta  map[string]*audioMeta
 	tunnel     func(bridge *TunnelBridge) bool
 	captures   map[string]func()
 }
 
 type closer interface{ Close() }
-
-type audioMeta struct {
-	format           AudioFormat
-	streamConnection string
-	audioLatencyMs   int
-	firstSample      uint32
-	originNs         int64
-	started          bool
-}
-
-type audioStreamEntry struct {
-	stream  *AudioStream
-	meta    *audioMeta
-	port    int
-	packets atomic.Uint64
-}
 
 // NewMediaEngine builds the engine. The NTP clock is per session; feedback
 // reads it from the session.
@@ -89,7 +64,6 @@ func NewMediaEngine(cfg *Config, sink MediaSink, mfi MfiAuthenticator, logger fu
 		logger:     logger,
 		streams:    make(map[string]closer),
 		pendingIap: make(map[string]*tunnelEntry),
-		audioMeta:  make(map[string]*audioMeta),
 		captures:   make(map[string]func()),
 	}
 }
@@ -221,101 +195,6 @@ func (l *screenListenerEntry) Close() {
 	}
 }
 
-// OnAudio negotiates an audio stream (CarPlayMediaEngine.onAudio).
-func (e *MediaEngine) OnAudio(s *Session, streamType int, params *bplist.Dict) (*bplist.Dict, bool) {
-	key := streamKey(s.ID(), "audio", streamType)
-	shared := s.SharedSecret()
-	if shared == nil {
-		return nil, false
-	}
-	bits := params.Uint("audioFormat")
-	audioType := params.String("audioType")
-	if audioType == "" {
-		audioType = "default"
-	}
-	latencyMs := int(params.Uint("audioLatencyMs"))
-	connID := unsignedPlistDecimal(params, "streamConnectionID")
-	format := AudioFormatFromBits(bits, streamType, audioType)
-	e.logger(fmt.Sprintf("airplay audio setup type=%d audioType=%s format=0x%x codec=%s rate=%d channels=%d latency=%dms",
-		streamType, audioType, bits, audioCodecName(format), format.SampleRate, format.Channels, latencyMs))
-
-	// Tear down any previous stream/meta for this type.
-	e.closeAudioKey(key, streamType)
-
-	decKey, err := DataStreamKey(shared, connID)
-	if err != nil {
-		return nil, false
-	}
-	meta := &audioMeta{format: format, streamConnection: connID, audioLatencyMs: latencyMs}
-	entry := &audioStreamEntry{meta: meta}
-	stream, err := NewAudioStream(format, decKey, &audioPacketRouter{engine: e, streamType: streamType, entry: entry})
-	if err != nil {
-		return nil, false
-	}
-	entry.stream = stream
-	entry.port = stream.DataPort()
-
-	resp := bplist.NewDict()
-	resp.Set("type", uint64(streamType))
-	resp.Set("dataPort", uint64(entry.port))
-	resp.Set("controlPort", uint64(stream.ControlPort()))
-	if connID != "" {
-		if v, perr := strconv.ParseUint(connID, 10, 64); perr == nil {
-			resp.Set("streamConnectionID", v)
-		}
-	}
-
-	e.mu.Lock()
-	e.streams[key] = stream
-	e.audioMeta[key] = meta
-	e.mu.Unlock()
-	go stream.Serve()
-	return resp, true
-}
-
-type audioPacketRouter struct {
-	engine     *MediaEngine
-	streamType int
-	entry      *audioStreamEntry
-}
-
-// OnRtp routes a decrypted packet into the sink, recording origin state.
-func (r *audioPacketRouter) OnRtp(format AudioFormat, packet []byte, sample uint32) {
-	count := r.entry.packets.Add(1)
-	if count == 1 || count%500 == 0 {
-		r.engine.logger(fmt.Sprintf("airplay audio packets type=%d count=%d bytes=%d sample=%d",
-			r.streamType, count, len(packet)-RTPHeaderLen, sample))
-	}
-	meta := r.entry.meta
-	r.engine.mu.Lock()
-	first := !meta.started
-	if first {
-		meta.started = true
-		meta.firstSample = sample
-		meta.originNs = time.Now().UnixNano()
-	}
-	r.engine.mu.Unlock()
-	if first {
-		r.engine.sink.OnAudioStarted(r.streamType, format, sample)
-	}
-	r.engine.sink.OnAudioRtp(r.streamType, format, packet, sample)
-}
-
-func audioCodecName(format AudioFormat) string {
-	switch {
-	case format.IsAac:
-		return "AAC"
-	case format.IsOpus:
-		return "Opus"
-	default:
-		return "LPCM"
-	}
-}
-
-func (r *audioPacketRouter) OnError(err error) {
-	r.engine.logger("audio packet error: " + err.Error())
-}
-
 // OnDataStream negotiates the iAP2 tunnel stream (type 130).
 func (e *MediaEngine) OnDataStream(s *Session, params *bplist.Dict) (*bplist.Dict, bool) {
 	e.logger("airplay data stream setup received")
@@ -329,7 +208,7 @@ func (e *MediaEngine) OnDataStream(s *Session, params *bplist.Dict) (*bplist.Dic
 		return nil, false
 	}
 	seed := unsignedPlistDecimal(params, "seed")
-	readKey, err := derive32(shared, DataStreamSalt+seed, DataStreamOutputKey)
+	readKey, err := DeriveKey(shared, DataStreamSalt+seed, DataStreamOutputKey)
 	if err != nil {
 		return nil, false
 	}
@@ -396,40 +275,6 @@ func (e *MediaEngine) tunnelHandler() func(*TunnelBridge) bool {
 	return e.tunnel
 }
 
-// OnFeedback builds the audio timing feedback (CarPlayMediaEngine.onFeedback).
-func (e *MediaEngine) OnFeedback(s *Session) *bplist.Dict {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	entries := []any{}
-	for key, meta := range e.audioMeta {
-		if !meta.started {
-			continue
-		}
-		streamType := streamTypeFromKey(key)
-		entry := bplist.NewDict()
-		entry.Set("type", uint64(streamType))
-		entry.Set("sampleRate", uint64(meta.format.RtpClockRate))
-		if v, err := strconv.ParseUint(meta.streamConnection, 10, 64); err == nil {
-			entry.Set("streamConnectionID", v)
-		}
-		ts := s.Ntp().SyncedNtp()
-		entry.Set("timestamp", ts)
-		entry.Set("timestampRawNs", uint64(time.Now().UnixNano()))
-		elapsedSec := float64(time.Now().UnixNano()-meta.originNs) / 1e9
-		playout := float64(meta.audioLatencyMs) / 1000
-		sampleTime := (uint64(meta.firstSample) + uint64(elapsedSec*float64(meta.format.RtpClockRate))) & 0xffffffff
-		_ = playout
-		entry.Set("sampleTime", sampleTime)
-		entries = append(entries, entry)
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-	feedback := bplist.NewDict()
-	feedback.Set("streams", entries)
-	return feedback
-}
-
 func streamTypeFromKey(key string) int {
 	for i := len(key) - 1; i >= 0; i-- {
 		if key[i] == '/' {
@@ -486,38 +331,18 @@ func keySession(key string) string {
 
 func (e *MediaEngine) closeStreamKeys(match func(string) bool) {
 	var toClose []closer
-	var audioKeys []string
-	var audioStopped []int
 	e.mu.Lock()
 	for key, c := range e.streams {
 		if match(key) {
 			toClose = append(toClose, c)
 			delete(e.streams, key)
 			delete(e.pendingIap, key)
-			if _, isAudio := e.audioMeta[key]; isAudio {
-				audioKeys = append(audioKeys, key)
-			}
-		}
-	}
-	for _, key := range audioKeys {
-		meta := e.audioMeta[key]
-		delete(e.audioMeta, key)
-		if meta != nil {
-			audioStopped = append(audioStopped, streamTypeFromKey(key))
 		}
 	}
 	e.mu.Unlock()
-	for _, streamType := range audioStopped {
-		e.sink.OnAudioStopped(streamType)
-	}
 	for _, c := range toClose {
 		c.Close()
 	}
-}
-
-func (e *MediaEngine) closeAudioKey(key string, streamType int) {
-	e.closeStreamKeys(func(k string) bool { return k == key })
-	_ = streamType
 }
 
 // unsignedPlistDecimal formats a plist integer as its unsigned decimal

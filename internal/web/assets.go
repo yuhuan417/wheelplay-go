@@ -6,7 +6,7 @@ import (
 )
 
 // Static assets served to the car browser. They are the WheelPlay car-page
-// assets (index.html/app.js/style.css/browser-audio.js)
+// assets (index.html/app.js/style.css)
 // ported unchanged from the Android app because the WebSocket protocol v1 is
 // byte-compatible with this Go server.
 //
@@ -20,11 +20,10 @@ type staticFile struct {
 
 func staticAsset(path string) (staticFile, bool) {
 	name := map[string]string{
-		"/":                 "assets/index.html",
-		"/index.html":       "assets/index.html",
-		"/app.js":           "assets/app.js",
-		"/style.css":        "assets/style.css",
-		"/browser-audio.js": "assets/browser-audio.js",
+		"/":           "assets/index.html",
+		"/index.html": "assets/index.html",
+		"/app.js":     "assets/app.js",
+		"/style.css":  "assets/style.css",
 	}[path]
 	if name == "" {
 		return staticFile{}, false

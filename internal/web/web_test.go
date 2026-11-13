@@ -69,40 +69,6 @@ func TestBrowserClientForwardsVideoToWebSocketSender(t *testing.T) {
 	}
 }
 
-func TestAudioPlaybackRequestedByDefault(t *testing.T) {
-	bridge := NewAudioBridge()
-	if playback, _ := bridge.RouteMessage()["playback"].(bool); !playback {
-		t.Fatal("browser audio playback must be enabled by default")
-	}
-}
-
-func TestAudioOutputRequiresReadyBrowserAndPlaybackRoute(t *testing.T) {
-	bridge := NewAudioBridge()
-	owner := new(int)
-	pcm := make([]byte, 320)
-	if _, ok := bridge.Output(100, 48000, 1, false, pcm); ok {
-		t.Fatal("audio must not be sent before a browser is attached")
-	}
-	if !bridge.Attach(owner, true) {
-		t.Fatal("browser attach failed")
-	}
-	if _, ok := bridge.Output(100, 48000, 1, false, pcm); ok {
-		t.Fatal("audio must wait for the browser readiness acknowledgement")
-	}
-	bridge.Ready(owner, true)
-	if _, ok := bridge.Output(100, 48000, 1, false, pcm); !ok {
-		t.Fatal("ready browser playback route must receive audio")
-	}
-	bridge.Ready(owner, false)
-	if _, ok := bridge.Output(100, 48000, 1, false, pcm); ok {
-		t.Fatal("disabled browser playback route must not receive audio")
-	}
-	bridge.Detach(owner)
-	if _, ok := bridge.Output(100, 48000, 1, false, pcm); ok {
-		t.Fatal("audio must stop when the browser detaches")
-	}
-}
-
 type testSessionHooks struct {
 	touches     int
 	keyframes   int
@@ -140,54 +106,6 @@ func TestLateInstalledHooksReceiveTouchAndVideoRecovery(t *testing.T) {
 	if hooks.touches != 1 || hooks.keyframes != 1 {
 		t.Fatalf("late hooks calls: touches=%d keyframes=%d", hooks.touches, hooks.keyframes)
 	}
-}
-
-func TestWPA1RoundTripAndValidation(t *testing.T) {
-	pcm := make([]byte, 800) // 400 mono frames = 50 ms at 8 kHz
-	packet, err := BuildWPA1(100, 8000, 1, true, 7, pcm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := ParseWPA1(packet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.Stream != 100 || p.SampleRate != 8000 || p.Channels != 1 || !p.Media || p.Sequence != 7 {
-		t.Fatalf("packet: %+v", p)
-	}
-	if p.DurationMillis() != 50 {
-		t.Fatalf("duration: %d", p.DurationMillis())
-	}
-	if p.Duration() != 50*time.Millisecond {
-		t.Fatalf("precise duration: %s", p.Duration())
-	}
-	if _, err := BuildWPA1(100, 4000, 2, false, 0, pcm); err == nil {
-		t.Fatal("low sample rate must be rejected")
-	}
-	if _, err := BuildWPA1(100, 44100, 3, false, 0, pcm); err == nil {
-		t.Fatal("3 channels must be rejected")
-	}
-	if _, err := ParseWPA1([]byte{1, 2, 3}); err == nil {
-		t.Fatal("short packet must be rejected")
-	}
-}
-
-func TestSenderDropsStaleAudioBeforeVideoAndRecovery(t *testing.T) {
-	sender := NewStreamSender(nil, nil, nil)
-	packet, err := BuildWPA1(100, 8000, 1, false, 1, make([]byte, 800))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sender.Audio(packet, 1)
-	sender.mu.Lock()
-	sender.audio[0].at = time.Now().Add(-time.Second)
-	sender.mu.Unlock()
-	sender.Video([]byte("video"), true)
-	payload, binaryFrame, ok := sender.Drain()
-	if !ok || !binaryFrame || !bytes.Equal(payload, []byte("video")) {
-		t.Fatalf("drained stale audio instead of video: ok=%t binary=%t payload=%q", ok, binaryFrame, payload)
-	}
-	sender.Close()
 }
 
 func TestTouchLeaseFixedSlots(t *testing.T) {
@@ -234,7 +152,6 @@ func TestStreamSenderControlPriorityAndBackpressure(t *testing.T) {
 	s := NewStreamSender(nil, nil, nil)
 	defer s.Close()
 	s.Control(CtrlStatus, []byte("status-1"), false)
-	s.Audio(mustWPA1(t, 100, 8000, false, 1), 1)
 	s.Video([]byte("frame-1"), true)
 
 	payload, _, ok := s.Drain()
@@ -242,75 +159,8 @@ func TestStreamSenderControlPriorityAndBackpressure(t *testing.T) {
 		t.Fatalf("control must drain first: %q", payload)
 	}
 	payload, _, ok = s.Drain()
-	if !ok || !bytes.Equal(payload, mustWPA1(t, 100, 8000, false, 1)) {
-		t.Fatalf("audio second: %v", payload)
-	}
-	payload, _, ok = s.Drain()
 	if !ok || string(payload) != "frame-1" {
-		t.Fatalf("video last: %v", payload)
-	}
-}
-
-func TestStreamSenderAudioAckWindow(t *testing.T) {
-	s := NewStreamSender(nil, nil, nil)
-	defer s.Close()
-	// Queue 8 packets; only 4 may drain before ACKs.
-	for i := 1; i <= 8; i++ {
-		s.Audio(mustWPA1(t, 100, 8000, true, uint32(i)), uint32(i))
-	}
-	drained := 0
-	for {
-		payload, _, ok := s.Drain()
-		if !ok {
-			t.Fatal("sender closed")
-		}
-		if _, err := ParseWPA1(payload); err != nil {
-			t.Fatalf("non-audio drained: %v", err)
-		}
-		drained++
-		if drained == 4 {
-			break
-		}
-	}
-	// The fifth packet must be gated: nothing new is deliverable.
-	gated := make(chan bool, 1)
-	go func() {
-		payload, _, ok := s.Drain()
-		_ = payload
-		gated <- ok
-	}()
-	select {
-	case <-gated:
-		t.Fatal("audio window must gate the fifth packet")
-	case <-time.After(150 * time.Millisecond):
-	}
-	// ACK everything → the rest drains.
-	s.AcknowledgeAudio(0xFFFFFFFF)
-	payload, _, ok := s.Drain()
-	if !ok {
-		t.Fatal("sender closed after ack")
-	}
-	if _, err := ParseWPA1(payload); err != nil {
-		t.Fatalf("expected audio after ack: %v", err)
-	}
-}
-
-func TestStreamSenderAudioBudget(t *testing.T) {
-	s := NewStreamSender(nil, nil, nil)
-	defer s.Close()
-	// Non-media budget is 100 ms; 10 packets of 50 ms = 500 ms must trim.
-	for i := 0; i < 10; i++ {
-		packet, err := BuildWPA1(100, 8000, 1, false, uint32(i+1), make([]byte, 800)) // 50 ms mono 8 kHz
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.Audio(packet, uint32(i+1))
-	}
-	s.mu.Lock()
-	queued := len(s.audio)
-	s.mu.Unlock()
-	if queued > 3 {
-		t.Fatalf("non-media queue should trim to ~2 packets, has %d", queued)
+		t.Fatalf("video frame: %v", payload)
 	}
 }
 
@@ -462,16 +312,6 @@ func TestVideoPerformanceSnapshot(t *testing.T) {
 	if d := timings["decrypt"]; d.MeanMs != 2.0 || d.P95Ms != 3.0 {
 		t.Fatalf("timings: %+v", d)
 	}
-}
-
-// mustWPA1 builds a valid audio packet for sender tests.
-func mustWPA1(t *testing.T, stream uint32, sampleRate int, media bool, seq uint32) []byte {
-	t.Helper()
-	packet, err := BuildWPA1(stream, sampleRate, 1, media, seq, make([]byte, sampleRate/100*2)) // 10 ms
-	if err != nil {
-		t.Fatal(err)
-	}
-	return packet
 }
 
 func TestViewportValidation(t *testing.T) {

@@ -52,9 +52,8 @@ func TestConfigRoundTripAndNormalize(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Default()
 	cfg.DisplayLastWidth, cfg.DisplayLastHeight = 1600, 900
-	cfg.MediaBufferMillis = 12345 // invalid → 300
-	cfg.DisplayScaleTenths = 42   // invalid → 10
-	cfg.UIScalePercent = 63       // invalid → 100
+	cfg.DisplayScaleTenths = 42 // invalid → 10
+	cfg.UIScalePercent = 63     // invalid → 100
 	if err := cfg.Save(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +61,7 @@ func TestConfigRoundTripAndNormalize(t *testing.T) {
 	if loaded.DisplayLastWidth != 1600 || loaded.DisplayLastHeight != 900 {
 		t.Fatalf("display memory lost: %v", loaded)
 	}
-	if loaded.MediaBufferMillis != 300 || loaded.DisplayScaleTenths != 10 || loaded.UIScalePercent != 100 {
+	if loaded.DisplayScaleTenths != 10 || loaded.UIScalePercent != 100 {
 		t.Fatalf("normalize failed: %+v", loaded)
 	}
 	// Unusable remembered size is dropped on load.
@@ -81,9 +80,6 @@ func TestSanitizers(t *testing.T) {
 	}
 	if SanitizeUIScale(80) != 100 || SanitizeUIScale(115) != 115 {
 		t.Fatal("ui scale presets")
-	}
-	if SanitizeMediaBuffer(400) != 300 || SanitizeMediaBuffer(500) != 500 {
-		t.Fatal("media buffer presets")
 	}
 }
 

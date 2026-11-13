@@ -6,7 +6,6 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"net"
-	"strconv"
 	"testing"
 	"time"
 
@@ -398,36 +397,6 @@ func TestScreenStreamReportsFrameDecryptError(t *testing.T) {
 	}
 }
 
-func TestAudioFormatBits(t *testing.T) {
-	f := AudioFormatFromBits(0x800000, 102, "media")
-	if !f.IsAac || f.SampleRate != 48000 || f.Channels != 2 {
-		t.Fatalf("aac48: %+v", f)
-	}
-	f = AudioFormatFromBits(0x40000000, 100, "telephony")
-	if !f.IsOpus || f.RtpClockRate != 48000 || f.SampleRate != 48000 || f.Channels != 1 {
-		t.Fatalf("opus48: %+v", f)
-	}
-	f = AudioFormatFromBits(0x10000000, 100, "telephony")
-	if f.RtpClockRate != 16000 || f.SampleRate != 48000 {
-		t.Fatalf("opus16: %+v", f)
-	}
-	f = AudioFormatFromBits(0x800, 100, "default")
-	if f.SampleRate != 44100 || f.Channels != 2 {
-		t.Fatalf("pcm44 stereo: %+v", f)
-	}
-	f = AudioFormatFromBits(0x4, 100, "default")
-	if f.SampleRate != 8000 || f.Channels != 1 {
-		t.Fatalf("pcm8 mono: %+v", f)
-	}
-	if f.TimestampMicros(48000) != 6_000_000 {
-		t.Fatalf("timestamp: %d", f.TimestampMicros(48000))
-	}
-	f = AudioFormatFromBits(0x0c, 100, "default")
-	if f.SampleRate != 44100 || f.Channels != 2 {
-		t.Fatalf("non-exact PCM format should use native fallback: %+v", f)
-	}
-}
-
 func TestTouchReport(t *testing.T) {
 	report, err := TouchReport([]Contact{{ID: 0, X: 0.5, Y: 0.25, Down: true}}, 800, 600)
 	if err != nil {
@@ -523,8 +492,14 @@ func TestInfoPlistStructure(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := v.(*bplist.Dict)
-	if d.Uint("features") != carplayFeatures {
+	if d.Uint("features") != carplayFeaturesNoAudio {
 		t.Fatalf("features: %x", d.Uint("features"))
+	}
+	if _, ok := d.Get("audioFormats"); ok {
+		t.Fatal("audioFormats must be absent")
+	}
+	if _, ok := d.Get("audioLatencies"); ok {
+		t.Fatal("audioLatencies must be absent")
 	}
 	if d.String("deviceID") != "AA:BB:CC:DD:EE:FF" {
 		t.Fatalf("deviceID: %s", d.String("deviceID"))
@@ -539,125 +514,6 @@ func TestInfoPlistStructure(t *testing.T) {
 	}
 	if d.StringDict("hevcInfo") == nil {
 		t.Fatal("hevcInfo missing")
-	}
-	// No audio features when audio is disabled.
-	cfg.AudioEnabled = false
-	out, _ = BuildInfoPlist(&cfg)
-	v, _ = bplist.Decode(out)
-	d = v.(*bplist.Dict)
-	if d.Uint("features") != carplayFeatures&^carplayAudioFeatures {
-		t.Fatalf("audio-disabled features: %x", d.Uint("features"))
-	}
-	if len(d.Array("audioFormats")) != 0 {
-		t.Fatal("audioFormats should be absent")
-	}
-}
-
-func TestInfoPlistAdvertisesWheelPlayAudioFormatsWithoutMicrophone(t *testing.T) {
-	cfg := DefaultConfig("AA:BB:CC:DD:EE:FF")
-	out, err := BuildInfoPlist(&cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v, err := bplist.Decode(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantOpus := map[string]bool{
-		"default": true, "alert": true, "telephony": true, "speechRecognition": true,
-	}
-	seen := map[string]bool{}
-	seenWirelessDefault := false
-	seenAudioTypes := map[string]bool{}
-	formats := v.(*bplist.Dict).Array("audioFormats")
-	for _, raw := range formats {
-		format := raw.(*bplist.Dict)
-		typ, audioType := format.Uint("type"), format.String("audioType")
-		seenAudioTypes[strconv.FormatUint(typ, 10)+"/"+audioType] = true
-		hasOpus := format.Uint("audioOutputFormats")&0x70000000 != 0
-		if typ == 100 && wantOpus[audioType] && !hasOpus {
-			t.Fatalf("Opus missing for type=%d audioType=%s", typ, audioType)
-		}
-		if hasOpus && typ == 100 && wantOpus[audioType] {
-			seen[audioType] = true
-		}
-		if typ == 101 && audioType == "default" {
-			seenWirelessDefault = hasOpus
-		}
-		if typ == 100 && audioType == "media" && hasOpus {
-			t.Fatal("Android does not advertise Opus for type=100 media")
-		}
-		wantAAC := uint64(aacLc44k)
-		if cfg.Entertainment48k {
-			wantAAC = aacLc48k
-		}
-		if typ == 102 && audioType == "media" && format.Uint("audioOutputFormats") != wantAAC {
-			t.Fatalf("type=102 media formats = %#x, want %#x", format.Uint("audioOutputFormats"), wantAAC)
-		}
-	}
-	for audioType := range wantOpus {
-		if !seen[audioType] {
-			t.Fatalf("missing Android Opus capability for %s", audioType)
-		}
-	}
-	if !seenWirelessDefault {
-		t.Fatal("type=101 default must advertise the Opus formats")
-	}
-	pcm := uint64(pcmVoiceMask | pcmStereo48k)
-	pcmMono := uint64(pcmMonoBase | pcmMono48kExtra)
-	wantFormats := []struct {
-		typ    uint64
-		name   string
-		output uint64
-	}{
-		{100, "compatibility", pcm},
-		{101, "compatibility", pcm},
-		{100, "default", pcm | opusFormats},
-		{100, "alert", pcm | opusFormats},
-		{100, "media", pcm},
-		{100, "telephony", pcmMono | opusFormats},
-		{100, "speechRecognition", pcmMono | opusFormats},
-		{101, "default", pcm | opusFormats},
-		{102, "media", aacLc48k},
-	}
-	if len(formats) != len(wantFormats) {
-		t.Fatalf("wheelplay audio format count = %d, want %d", len(formats), len(wantFormats))
-	}
-	for i, want := range wantFormats {
-		got := formats[i].(*bplist.Dict)
-		if got.Uint("type") != want.typ || got.String("audioType") != want.name ||
-			got.Uint("audioOutputFormats") != want.output {
-			t.Errorf("audioFormats[%d] = (%d, %q, %#x), want (%d, %q, %#x)", i,
-				got.Uint("type"), got.String("audioType"), got.Uint("audioOutputFormats"),
-				want.typ, want.name, want.output)
-		}
-		if _, ok := got.Get("audioInputFormats"); ok {
-			t.Errorf("audioFormats[%d] unexpectedly advertises microphone input", i)
-		}
-		key := strconv.FormatUint(want.typ, 10) + "/" + want.name
-		if !seenAudioTypes[key] {
-			t.Errorf("missing wheelplay audio format %s", key)
-		}
-	}
-	latencies := v.(*bplist.Dict).Array("audioLatencies")
-	wantLatencies := []struct {
-		typ  uint64
-		name string
-	}{
-		{100, ""}, {100, "default"}, {100, "media"}, {100, "telephony"}, {100, "speechRecognition"},
-		{100, "alert"}, {101, ""}, {101, "default"}, {102, "default"},
-	}
-	if len(latencies) != len(wantLatencies) {
-		t.Fatalf("wheelplay audio latency count = %d, want %d", len(latencies), len(wantLatencies))
-	}
-	for i, want := range wantLatencies {
-		got := latencies[i].(*bplist.Dict)
-		if got.Uint("type") != want.typ || got.String("audioType") != want.name ||
-			got.Uint("inputLatencyMicros") != 0 || got.Uint("outputLatencyMicros") != 0 {
-			t.Errorf("audioLatencies[%d] = (%d, %q, %d, %d), want (%d, %q, 0, 0)", i,
-				got.Uint("type"), got.String("audioType"), got.Uint("inputLatencyMicros"),
-				got.Uint("outputLatencyMicros"), want.typ, want.name)
-		}
 	}
 }
 
