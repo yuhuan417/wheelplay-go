@@ -1,8 +1,8 @@
 # /etc/systemd/system/wheelplay-go.service
 [Unit]
 Description=WheelPlay wireless CarPlay receiver (Go)
-After=network.target dnsmasq.service bluetooth.service wheelplay-rfcomm.service
-Wants=dnsmasq.service bluetooth.service wheelplay-rfcomm.service
+After=network.target v200ai-ap.service dnsmasq.service bluetooth.service wheelplay-rfcomm.service
+Wants=v200ai-ap.service dnsmasq.service bluetooth.service wheelplay-rfcomm.service
 
 [Service]
 # 站点相关参数放这里，例如：

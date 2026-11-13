@@ -393,6 +393,7 @@ if (typeof document !== 'undefined') {
   }
   let socket = null, stopped = true, retry = null, attempts = 0;
   let width = 1280, height = 720, live = false, lastFrame = 0, lastStatus = 0;
+  let teslaFullscreenOffline = false;
   let heartbeat = null, moveRaf = null, moveDirty = false, moveGeneration = 0, outbox = null;
   let viewportReportTimer = null, lastViewportSignature = '';
   const hideToolbarOption = $('hide-toolbar');
@@ -401,13 +402,42 @@ if (typeof document !== 'undefined') {
   hideToolbarOption.addEventListener('change', () => {
     try { window.localStorage.setItem(hideToolbarPreference, String(hideToolbarOption.checked)); } catch (_) {}
   });
+  const teslaFullscreenOption = $('tesla-fullscreen');
+  const teslaFullscreenPreference = 'wheelplay.teslaFullscreen';
+  const teslaFullscreenReturn = new URLSearchParams(location.search).has('www.1905.com');
+  try { teslaFullscreenOption.checked = window.localStorage.getItem(teslaFullscreenPreference) !== 'false'; } catch (_) {
+    teslaFullscreenOption.checked = true;
+  }
+  teslaFullscreenOption.addEventListener('change', () => {
+    try { window.localStorage.setItem(teslaFullscreenPreference, String(teslaFullscreenOption.checked)); } catch (_) {}
+  });
+  async function teslaFullscreenSitesReachable() {
+    const urls = ['https://v.qq.com/favicon.ico', 'https://www.1905.com/favicon.ico'];
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    try {
+      await Promise.all(urls.map(url => fetch(url, {
+        mode: 'no-cors', cache: 'no-store', signal: controller.signal,
+      })));
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  function teslaFullscreenURL() {
+    return 'https://v.qq.com/search_redirect.html?url=https://www.1905.com/api/redirec.html?redirect_url='
+      + `${location.origin}?www.1905.com`;
+  }
   const pointers = new Map();
   const send = (data, kind) => outbox ? outbox.send(data, kind) : false;
-  $('secure-setup').addEventListener('toggle', async () => {
-    if (!$('secure-setup').open) return;
+  let renewalSubmitting = false, renewalFeedback = '', renewalPoll = null;
+  async function refreshTLSInfo() {
     $('https-entry').removeAttribute('href');
     try {
       const response = await fetch('/tls.json', { cache: 'no-store' });
+      if (!response.ok) throw new Error('tls status unavailable');
       const info = await response.json();
       if (info.available && Number.isInteger(info.port) && info.port >= 1 && info.port <= 65535) {
         const endpoint = new URL(location.href);
@@ -418,8 +448,72 @@ if (typeof document !== 'undefined') {
       $('tls-fingerprint').textContent = info.enabled === false ? 'HTTPS 已关闭，请在 App 的 Web 监听中开启。'
         : info.fingerprint || 'HTTPS 正在准备，请稍后重新展开。';
       $('tls-error').textContent = info.error || '';
-    } catch (_) { $('tls-error').textContent = '证书信息暂时无法读取'; }
+      $('tls-summary').textContent = info.enabled ? 'HTTPS 证书状态' : 'HTTPS 未启用';
+      const notBefore = Date.parse(info.certificateNotBefore || '');
+      const notAfter = Date.parse(info.certificateNotAfter || '');
+      if (Number.isFinite(notAfter)) {
+        const until = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }).format(notAfter);
+        const remaining = Math.ceil((notAfter - Date.now()) / 86400000);
+        const validNow = Number.isFinite(notBefore) && Date.now() >= notBefore && Date.now() <= notAfter;
+        $('certificate-status').textContent = validNow
+          ? `当前 HTTPS 证书有效，至 ${until}（剩余 ${remaining} 天）${info.certificateSubject ? ` · ${info.certificateSubject}` : ''}`
+          : Date.now() < notBefore ? `当前 HTTPS 证书尚未生效，将于 ${new Date(notBefore).toLocaleString('zh-CN')} 生效`
+            : `当前 HTTPS 证书已过期（${until}）`;
+      } else {
+        $('certificate-status').textContent = info.error || '尚无可用的 HTTPS 证书';
+      }
+      const phase = info.renewalPhase || '未启用';
+      $('renewal-status').textContent = renewalFeedback || (info.renewalError
+        ? `续签失败：${info.renewalError}`
+        : info.renewalBusy ? `证书续签进行中：${phase}`
+          : info.renewalMessage || `域名证书续签：${phase}${info.renewalDomain ? ` · ${info.renewalDomain}` : ''}`);
+      $('renew-certificate').disabled = renewalSubmitting || info.renewalBusy || info.renewalEnabled !== true;
+      return info;
+    } catch (_) {
+      $('tls-error').textContent = '证书信息暂时无法读取';
+      $('certificate-status').textContent = '证书状态暂时无法读取';
+      $('renew-certificate').disabled = true;
+      return null;
+    }
+  }
+  $('secure-setup').addEventListener('toggle', () => {
+    if ($('secure-setup').open) void refreshTLSInfo();
   });
+  $('renew-certificate').addEventListener('click', async () => {
+    if (renewalSubmitting) return;
+    renewalSubmitting = true;
+    renewalFeedback = '正在提交证书检查与续签…';
+    $('renew-certificate').disabled = true;
+    $('renewal-status').textContent = renewalFeedback;
+    try {
+      const response = await fetch('/tls/renew', { method: 'POST', cache: 'no-store' });
+      const result = await response.json();
+      renewalFeedback = result.message || (response.ok ? '续签请求已提交' : '续签请求失败');
+    } catch (_) {
+      renewalFeedback = '无法提交续签请求，请检查网络连接';
+    } finally {
+      renewalSubmitting = false;
+      void refreshTLSInfo();
+    }
+    if (renewalFeedback.startsWith('已提交')) {
+      clearInterval(renewalPoll);
+      const deadline = Date.now() + 10 * 60 * 1000;
+      renewalPoll = setInterval(async () => {
+        const info = await refreshTLSInfo();
+        if (!info) return;
+        if (!info.renewalBusy) {
+          clearInterval(renewalPoll); renewalPoll = null;
+          renewalFeedback = '';
+          void refreshTLSInfo();
+        } else if (Date.now() >= deadline) {
+          clearInterval(renewalPoll); renewalPoll = null;
+          renewalFeedback = '续签仍在处理，可稍后重新打开证书状态查看';
+          void refreshTLSInfo();
+        }
+      }, 5000);
+    }
+  });
+  void refreshTLSInfo();
   let cachedDisplayRect = null, cachedRectSurface = null;
   function invalidateDisplayRect() { cachedDisplayRect = null; cachedRectSurface = null; }
   function getSurfaceRect(surface) {
@@ -588,14 +682,21 @@ if (typeof document !== 'undefined') {
         },
       });
       $('message').textContent = '';
-      $('phone-connect').disabled = false;
-      $('phone-connect-message').textContent = '请保持 Android 上的 WheelPlay 在前台；点击连接 iPhone，按提示完成授权。';
+      $('phone-connect').disabled = true;
+      $('phone-connect-message').textContent = '正在主动连接 iPhone；下面显示蓝牙与 CarPlay 的连接阶段。';
       $('pairing').hidden = true; $('display').hidden = false; $('disconnect').hidden = false;
       $('topbar').hidden = false;
       lastViewportSignature = '';
       scheduleViewportReport();
       $('status').textContent = '已连接 · 等待画面';
+      if (teslaFullscreenOffline) {
+        setStatus('特斯拉全屏不可用 · 车机无法访问外网，继续显示普通画面', 8000);
+      }
       send({ type: 'ping' });
+      if (!send({ type: 'phone-connect' })) {
+        $('phone-connect').disabled = false;
+        $('phone-connect-message').textContent = '连接请求暂未发送，请点击下方按钮重试。';
+      }
       clearInterval(heartbeat);
       heartbeat = setInterval(() => {
         if (Date.now() - lastStatus > 6000) { ws.close(); return; }
@@ -700,20 +801,36 @@ if (typeof document !== 'undefined') {
     };
     ws.onerror = () => {}; // onclose owns retry and visible error state.
   }
-  $('connect-form').addEventListener('submit', event => {
+  $('connect-form').addEventListener('submit', async event => {
     event.preventDefault();
     $('connect').disabled = true; $('message').textContent = '';
-    stopped = false; attempts = 0; connect();
+    if (teslaFullscreenOption.checked && !teslaFullscreenReturn) {
+      if (await teslaFullscreenSitesReachable()) {
+        location.href = teslaFullscreenURL();
+        return;
+      }
+      teslaFullscreenOffline = true;
+      $('message').textContent = '特斯拉全屏需要外网跳转；当前无法访问跳转页面，继续使用普通浏览器画面。';
+    }
+    startConnection();
   });
+  function startConnection() {
+    $('connect').disabled = true;
+    stopped = false; attempts = 0; connect();
+  }
   $('phone-connect').addEventListener('click', () => {
     if (!socket || socket.readyState !== WebSocket.OPEN || !send({ type: 'phone-connect' })) {
       $('phone-connect-message').textContent = '浏览器连接已中断，请重新连接后再试。';
       return;
     }
     $('phone-connect').disabled = true;
-    $('phone-connect-message').textContent = '正在请求连接 iPhone…';
+    $('phone-connect-message').textContent = '正在主动请求连接蓝牙与 CarPlay…';
   });
   $('disconnect').addEventListener('click', () => disconnect());
+  if (teslaFullscreenReturn) {
+    $('message').textContent = '正在返回 CarPlay 画面…';
+    startConnection();
+  }
   // A separate layer prevents Android Chrome's native video gestures cancelling drags.
   for (const surface of [wcCanvas, touchSurface]) {
   surface.addEventListener('contextmenu', event => event.preventDefault());

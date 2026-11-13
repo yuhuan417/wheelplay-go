@@ -3,6 +3,9 @@ package web
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,6 +13,63 @@ import (
 	"wheelplay-go/internal/airplay"
 	"wheelplay-go/internal/probe"
 )
+
+func TestTLSStatusAndRenewalRoutes(t *testing.T) {
+	session := NewSession(nil, 1280, 720)
+	defer session.Close()
+	server := NewServer(session, false)
+	server.SetTLSActions(func() map[string]any {
+		return map[string]any{"certificateNotAfter": "2030-01-01T00:00:00Z", "renewalEnabled": true}
+	}, func() (string, bool) { return "续签已提交", true })
+	app := httptest.NewServer(server.Handler())
+	defer app.Close()
+
+	response, err := http.Get(app.URL + "/tls.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&status); err != nil {
+		response.Body.Close()
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if status["certificateNotAfter"] != "2030-01-01T00:00:00Z" || status["renewalEnabled"] != true {
+		t.Fatalf("TLS status fields missing: %+v", status)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, app.URL+"/tls/renew", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", app.URL)
+	response, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var result map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || result["accepted"] != true || result["message"] != "续签已提交" {
+		t.Fatalf("renewal response: code=%d body=%+v", response.StatusCode, result)
+	}
+
+	req, err = http.NewRequest(http.MethodPost, app.URL+"/tls/renew", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "http://attacker.example")
+	response, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin renewal status=%d, want 403", response.StatusCode)
+	}
+}
 
 func TestWVC1RoundTrip(t *testing.T) {
 	configData := []byte{0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x08, 0x67, 0x42}

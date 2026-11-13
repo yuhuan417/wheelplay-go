@@ -306,6 +306,59 @@ func main() {
 			go manager.Run()
 		}
 	}
+	for _, server := range servers {
+		server.SetTLSActions(func() map[string]any {
+			status := map[string]any{
+				"renewalEnabled": domainCfg.Enabled && (!cfg.BtTetherEnabled || renewScheduler != nil),
+				"renewalPhase":   "未启用",
+			}
+			if !domainCfg.Enabled {
+				status["renewalMessage"] = "DNSPod / ACME 证书续签未启用"
+			} else if cfg.BtTetherEnabled && renewScheduler == nil {
+				status["renewalMessage"] = "蓝牙 tether 未配置，无法执行域名证书续签"
+			}
+			if cert := servingCertificate.Load(); cert != nil && len(cert.Certificate) > 0 {
+				leaf := cert.Leaf
+				if leaf == nil {
+					leaf, _ = x509.ParseCertificate(cert.Certificate[0])
+				}
+				if leaf != nil {
+					status["certificateNotBefore"] = leaf.NotBefore.Format(time.RFC3339)
+					status["certificateNotAfter"] = leaf.NotAfter.Format(time.RFC3339)
+					status["certificateSubject"] = leaf.Subject.CommonName
+				}
+			}
+			state := manager.State()
+			phase := state.Phase
+			if domainCfg.Enabled && phase == "未启用" {
+				phase = "待检查"
+			}
+			status["renewalPhase"] = phase
+			if state.Message != "" {
+				status["renewalMessage"] = state.Message
+			}
+			status["renewalError"] = state.LastError
+			status["renewalDomain"] = state.Domain
+			status["renewalBusy"] = state.Phase == "检查中" || state.Phase == "申请中"
+			if renewScheduler != nil && renewScheduler.RenewalBusy() {
+				status["renewalBusy"] = true
+			}
+			return status
+		}, func() (string, bool) {
+			if !domainCfg.Enabled {
+				return "DNSPod / ACME 证书续签未启用", false
+			}
+			if cfg.BtTetherEnabled {
+				if renewScheduler == nil {
+					return "蓝牙网络续签未配置，请检查 tether 设备 MAC", false
+				}
+				renewScheduler.RenewNow()
+				return "已提交续签检查；系统将通过 iPhone 蓝牙网络尝试连接外网", true
+			}
+			manager.RequestCheck()
+			return "已提交证书续签检查", true
+		})
+	}
 
 	// ---- Autostart ------------------------------------------------------
 	if cfg.AutoConnect || cfg.AutoStartOnBoot {
@@ -346,10 +399,7 @@ type appHooks struct {
 
 // RequestPhoneConnection starts the CarPlay bring-up.
 func (h *appHooks) RequestPhoneConnection() string {
-	if !h.ctrl.Start() {
-		return "连接流程已在运行，请等待当前连接完成"
-	}
-	return "iPhone 会话已启动，请等待连接完成"
+	return h.ctrl.RequestConnection()
 }
 
 // SendTouch delegates to the controller queue.

@@ -74,6 +74,18 @@ func TestConfigRoundTripAndNormalize(t *testing.T) {
 	}
 }
 
+func TestRenewalCadenceDefaultsToSixHours(t *testing.T) {
+	if got := Default().RenewalWindowHours; got != 6 {
+		t.Fatalf("default renewal interval = %d hours, want 6", got)
+	}
+	cfg := Default()
+	cfg.RenewalWindowHours = 0
+	cfg.normalize()
+	if cfg.RenewalWindowHours != 6 {
+		t.Fatalf("normalized renewal interval = %d hours, want 6", cfg.RenewalWindowHours)
+	}
+}
+
 func TestSanitizers(t *testing.T) {
 	if SanitizeDisplayScale(2) != 3 || SanitizeDisplayScale(11) != 10 {
 		t.Fatal("scale clamp")

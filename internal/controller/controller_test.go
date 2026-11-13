@@ -129,6 +129,17 @@ func (u blockingUplink) AwaitAssociation(timeout time.Duration, cancel func() bo
 	return false
 }
 
+type repeatBlockingUplink struct{ entered chan struct{} }
+
+func (u repeatBlockingUplink) IsAssociated() bool { return false }
+func (u repeatBlockingUplink) AwaitAssociation(timeout time.Duration, cancel func() bool) bool {
+	u.entered <- struct{}{}
+	for !cancel() {
+		time.Sleep(time.Millisecond)
+	}
+	return false
+}
+
 type stubMfi struct{}
 
 func (stubMfi) ProtocolMajor() int                   { return 2 }
@@ -204,6 +215,40 @@ func TestControllerStartInitializesGeneration(t *testing.T) {
 		t.Fatalf("initial generation: %d, want 1", generation)
 	}
 	controller.Close()
+}
+
+func TestRequestConnectionRestartsBringUpWithoutActiveAirPlay(t *testing.T) {
+	cfg := airplay.DefaultConfig("AA:BB:CC:DD:EE:FF")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uplink := repeatBlockingUplink{entered: make(chan struct{}, 2)}
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, uplink,
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+	if !c.Start() {
+		t.Fatal("initial start failed")
+	}
+	select {
+	case <-uplink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("initial bring-up did not start")
+	}
+	if message := c.RequestConnection(); message != "正在重新连接蓝牙与无线 CarPlay" {
+		t.Fatalf("request message: %q", message)
+	}
+	select {
+	case <-uplink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("explicit request did not start a fresh bring-up")
+	}
+	c.mu.Lock()
+	generation := c.generation
+	c.mu.Unlock()
+	if generation != 2 {
+		t.Fatalf("generation=%d, want 2", generation)
+	}
 }
 
 func TestBeginHandoffCompletesWhenTunnelWasAlreadyReady(t *testing.T) {

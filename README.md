@@ -51,9 +51,10 @@ Android APK 的 Go 移植版，位于独立目录 `~/wheelplay-go`，协议实�
 - **蓝牙同时承载两条链路**：iAP2 RFCOMM 是 CarPlay 的控制通道（本来就要连）；
   BNEP（Bluetooth PAN/NAP）在需要续签时连 iPhone 热点拿默认路由。两者在同一
   hci 上共存，续签流量只有 ~100 KB，对射频共存无压力，**Wi-Fi 射频完全不动**。
-- **续签调度**（`internal/topology`）：默认每 12 h（可配 `renewalWindowHours`）
-  连接 BT PAN → DHCP → 确认出网 → `domain.CheckOnce()`（DNSPod A 记录 +
-  ACME DNS-01）→ 断开。默认只在 CarPlay 空闲时执行（`renewOnlyIdle`）；
+- **续签调度**（`internal/topology`）：服务启动后立即检查；证书剩余有效期超过
+  30 天时每 6 h 检查，进入 30 天窗口或证书无效时每 5 min 重试。优先复用系统
+  已建立的 BT PAN（不主动断开）；没有系统连接时才自行连接并在结束后断开。
+  默认只在 CarPlay 空闲时执行（`renewOnlyIdle`）；
   ACME 的传播检查用公共递归 DNS（1.1.1.1/8.8.8.8），不依赖板子本地 resolver。
 
 前置条件：iPhone 与板子在系统蓝牙里**先配对**，且 iPhone 的"个人热点"开启

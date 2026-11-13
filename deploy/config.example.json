@@ -4,7 +4,7 @@
   "httpsEnabled": true,
   "btTetherEnabled": false,
   "hostapdConf": "/etc/hostapd/hostapd.conf",
-  "renewalWindowHours": 12,
+  "renewalWindowHours": 6,
   "renewOnlyIdle": false,
   "ownDomain": {
     "enabled": false,

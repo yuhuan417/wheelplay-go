@@ -73,7 +73,7 @@ type Config struct {
 	// Topology: pure-AP Wi-Fi with Bluetooth-tethered renewal.
 	BtTetherEnabled    bool   `json:"btTetherEnabled"`
 	BtTetherDeviceMAC  string `json:"btTetherDeviceMac"`
-	RenewalWindowHours int    `json:"renewalWindowHours"` // default 12
+	RenewalWindowHours int    `json:"renewalWindowHours"` // default 6
 	RenewOnlyIdle      bool   `json:"renewOnlyIdle"`
 	HostapdConf        string `json:"hostapdConf"` // default /etc/hostapd/hostapd.conf
 }
@@ -151,6 +151,7 @@ func Default() Config {
 		HTTPSPort:              8443,
 		HTTPSEnabled:           true,
 		OwnDomain:              OwnDomainSettings{},
+		RenewalWindowHours:     6,
 	}
 }
 
@@ -212,7 +213,7 @@ func (c *Config) normalize() {
 		c.Pairings = make(map[string]string)
 	}
 	if c.RenewalWindowHours <= 0 {
-		c.RenewalWindowHours = 12
+		c.RenewalWindowHours = 6
 	}
 	if c.HostapdConf == "" {
 		c.HostapdConf = "/etc/hostapd/hostapd.conf"

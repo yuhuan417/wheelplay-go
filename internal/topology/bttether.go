@@ -35,13 +35,15 @@ type BtTether struct {
 
 	// Test seams: DHCPFunc replaces the DHCP execution, InternetCheck the
 	// outbound probe.
-	DHCPFunc      func(ctx context.Context, iface string) error
-	InternetCheck func() bool
+	DHCPFunc          func(ctx context.Context, iface string) error
+	InternetCheck     func() bool
+	ExistingInterface func() string
 
 	iface string
 	mu    struct {
 		sync.Mutex
 		connected bool
+		owned     bool
 	}
 }
 
@@ -75,6 +77,23 @@ func (t *BtTether) Connect(ctx context.Context) (string, error) {
 	}
 	t.mu.Unlock()
 
+	existing := existingBNEPInterface
+	if t.ExistingInterface != nil {
+		existing = t.ExistingInterface
+	}
+	if iface := existing(); iface != "" {
+		t.mu.Lock()
+		t.iface = iface
+		t.mu.connected = true
+		t.mu.owned = false
+		t.mu.Unlock()
+		t.log("bt-tether: reusing " + iface)
+		return iface, nil
+	}
+	if strings.TrimSpace(t.MAC) == "" {
+		return "", fmt.Errorf("蓝牙 PAN 未连接且未配置 iPhone MAC")
+	}
+
 	iface, err := t.Bluez.ConnectNAP(t.MAC)
 	if err != nil {
 		return "", fmt.Errorf("蓝牙 PAN 连接失败: %w", err)
@@ -86,6 +105,7 @@ func (t *BtTether) Connect(ctx context.Context) (string, error) {
 	t.mu.Lock()
 	t.iface = iface
 	t.mu.connected = true
+	t.mu.owned = true
 	t.mu.Unlock()
 	t.log("bt-tether: " + iface + " up")
 	return iface, nil
@@ -95,15 +115,39 @@ func (t *BtTether) Connect(ctx context.Context) (string, error) {
 func (t *BtTether) Disconnect() {
 	t.mu.Lock()
 	connected := t.mu.connected
+	owned := t.mu.owned
 	t.iface = ""
 	t.mu.connected = false
+	t.mu.owned = false
 	t.mu.Unlock()
-	if !connected {
+	if !connected || !owned {
 		return
 	}
 	if err := t.Bluez.DisconnectNAP(t.MAC); err != nil {
 		t.log("bt-tether disconnect: " + err.Error())
 	}
+}
+
+func existingBNEPInterface() string {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range interfaces {
+		if !strings.HasPrefix(iface.Name, "bnep") || iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			if ipNet, ok := addr.(*net.IPNet); ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() {
+				return iface.Name
+			}
+		}
+	}
+	return ""
 }
 
 // HasInternet probes outbound TCP connectivity.

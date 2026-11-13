@@ -8,12 +8,13 @@ import (
 )
 
 // RenewScheduler drives periodic certificate renewal over the Bluetooth
-// tether: connect PAN → wait for internet → run the domain check → disconnect.
-// The Wi-Fi radio never leaves AP mode.
+// tether: reuse a system-managed PAN when present, run the domain check, and
+// disconnect only a PAN connection created by this scheduler.
 type RenewScheduler struct {
-	Tether   *BtTether
-	Interval time.Duration // default 12 h
-	OnlyIdle bool          // skip while a CarPlay session is streaming
+	Tether       *BtTether
+	Interval     time.Duration // normal check cadence, usually 6 h
+	NextInterval func() time.Duration
+	OnlyIdle     bool // skip while a CarPlay session is streaming
 
 	Busy   func() bool  // reports an active CarPlay session
 	Renew  func() error // domain.CheckOnce
@@ -34,7 +35,7 @@ func NewRenewScheduler(tether *BtTether, interval time.Duration, onlyIdle bool, 
 		logger = func(string) {}
 	}
 	if interval <= 0 {
-		interval = 12 * time.Hour
+		interval = 6 * time.Hour
 	}
 	return &RenewScheduler{
 		Tether:   tether,
@@ -50,17 +51,34 @@ func NewRenewScheduler(tether *BtTether, interval time.Duration, onlyIdle bool, 
 
 // Run executes the loop until Stop.
 func (s *RenewScheduler) Run() {
-	ticker := time.NewTicker(s.Interval)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-s.stopCh:
 			return
-		case <-s.force:
-		case <-ticker.C:
+		default:
 		}
 		s.runRenewal()
+		timer := time.NewTimer(s.nextInterval())
+		select {
+		case <-s.stopCh:
+			timer.Stop()
+			return
+		case <-s.force:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
+}
+
+func (s *RenewScheduler) nextInterval() time.Duration {
+	interval := s.Interval
+	if s.NextInterval != nil {
+		interval = s.NextInterval()
+	}
+	if interval <= 0 {
+		return 6 * time.Hour
+	}
+	return interval
 }
 
 // RenewNow forces one renewal attempt (e.g. after wake).
@@ -88,6 +106,14 @@ func (s *RenewScheduler) Status() (time.Time, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastAt, s.lastError
+}
+
+// RenewalBusy reports whether a forced or scheduled renewal is queued or running.
+func (s *RenewScheduler) RenewalBusy() bool {
+	s.mu.Lock()
+	running := s.running
+	s.mu.Unlock()
+	return running || len(s.force) > 0
 }
 
 func (s *RenewScheduler) runRenewal() {

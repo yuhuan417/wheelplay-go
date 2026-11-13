@@ -98,7 +98,7 @@ $EDITOR /var/lib/wheelplay/config.json
 
 | 键 | 值 | 说明 |
 |---|---|---|
-| `btTetherEnabled` | `false` | tether 由系统负责 |
+| `btTetherEnabled` | `false` | 启用本程序的 DNSPod/ACME 续签调度；系统已建立的 `bnep` 会被复用。此项不控制系统 tether 服务本身 |
 | `ownDomain` | 按需 | `zone` + `record` 配访问域名，填 `secretId`、`secretKey` 和可选 `email` 后启用 DNSPod/ACME；A 记录设置为 `6.6.6.6` |
 
 ### systemd

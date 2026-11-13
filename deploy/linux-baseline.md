@@ -7,7 +7,7 @@
 | 链路 | 当前配置 | 运行状态 |
 |---|---|---|
 | USB OTG 管理口 | 复合 USB gadget：NCM 网卡 + ACM 串口；盒子 `usb0=192.168.60.1/24` | 已连接；USB DHCP 给电脑分配地址，当前电脑租约为 `192.168.60.21`；SSH 22 端口可用 |
-| Wi-Fi AP | `wlan0=192.168.50.1/24`；5 GHz、信道 36；hostapd 管理 | `v200ai-ap.service` 负责拉起，当前 `hostapd` 状态为 ENABLED |
+| Wi-Fi AP | `wlan0=192.168.50.1/24`；5 GHz、信道 149（80 MHz 中心 155）；hostapd 管理 | `v200ai-ap.service` 负责拉起，当前 `hostapd` 状态为 ENABLED |
 | AP DHCP/DNS | dnsmasq 监听 `wlan0`，地址池 `192.168.50.10`–`192.168.50.200`，网关和 DNS 为 `192.168.50.1` | 已运行 |
 | 蓝牙 PAN 上行 | 已配对并信任的 iPhone；接口 `bnep0` | 当前已连接，盒子地址 `172.20.10.2/28`，默认路由经 `172.20.10.1` |
 | AP 出网 | `192.168.50.0/24` 经 `bnep0` MASQUERADE | `ip_forward=1`，NAT 规则已装，盒子已能 ping 通公网 IP |

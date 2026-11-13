@@ -63,6 +63,59 @@ func TestSchedulerConnectRenewDisconnect(t *testing.T) {
 	}
 }
 
+func TestSchedulerRunsImmediately(t *testing.T) {
+	bt := &fakeTether{iface: "bnep0"}
+	tether := newTestTether(bt)
+	renewed := make(chan struct{}, 1)
+	s := NewRenewScheduler(tether, time.Hour, false, nil, func() error {
+		renewed <- struct{}{}
+		return nil
+	}, func(string) {})
+	s.NextInterval = func() time.Duration { return 5 * time.Minute }
+	done := make(chan struct{})
+	go func() {
+		s.Run()
+		close(done)
+	}()
+	select {
+	case <-renewed:
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not check immediately")
+	}
+	s.Stop()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not stop")
+	}
+}
+
+func TestBtTetherReusesSystemInterfaceWithoutDisconnecting(t *testing.T) {
+	bt := &fakeTether{iface: "bnep1"}
+	tether := newTestTether(bt)
+	tether.ExistingInterface = func() string { return "bnep0" }
+	iface, err := tether.Connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if iface != "bnep0" || bt.connects != 0 {
+		t.Fatalf("iface=%q direct-connects=%d", iface, bt.connects)
+	}
+	tether.Disconnect()
+	if bt.disconnects != 0 {
+		t.Fatal("reused system tether must not be disconnected")
+	}
+}
+
+func TestBtTetherNeedsMACOnlyWhenNoSystemInterfaceExists(t *testing.T) {
+	tether := newTestTether(&fakeTether{iface: "bnep1"})
+	tether.MAC = ""
+	tether.ExistingInterface = func() string { return "" }
+	if _, err := tether.Connect(context.Background()); err == nil {
+		t.Fatal("connecting a new PAN without a device MAC must fail")
+	}
+}
+
 func TestSchedulerRenewErrorStillDisconnects(t *testing.T) {
 	bt := &fakeTether{iface: "bnep0"}
 	tether := newTestTether(bt)

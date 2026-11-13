@@ -40,6 +40,7 @@ type Manager struct {
 	running           bool
 	forceCh           chan struct{}
 	stopped           bool
+	stopCh            chan struct{}
 
 	// InstallHook installs a freshly issued identity into the web listener.
 	InstallHook func(chainPEM, keyPEM []byte) error
@@ -58,6 +59,7 @@ func NewManager(dir string, config OwnDomainConfig) *Manager {
 		dir:     dir,
 		config:  config,
 		forceCh: make(chan struct{}, 1),
+		stopCh:  make(chan struct{}),
 		now:     time.Now,
 		state:   ManagerState{Phase: "未启用"},
 	}
@@ -96,7 +98,10 @@ func (m *Manager) RequestCheck() {
 // Stop terminates the loop.
 func (m *Manager) Stop() {
 	m.mu.Lock()
-	m.stopped = true
+	if !m.stopped {
+		m.stopped = true
+		close(m.stopCh)
+	}
 	m.mu.Unlock()
 }
 
@@ -104,12 +109,13 @@ func (m *Manager) Stop() {
 func (m *Manager) Run() {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
+	force := false
 	for {
 		m.mu.Lock()
 		stopped := m.stopped
-		force := len(m.forceCh) > 0
-		if force {
+		if len(m.forceCh) > 0 {
 			<-m.forceCh
+			force = true
 		}
 		due := m.now().After(m.nextCheckAt)
 		m.mu.Unlock()
@@ -118,10 +124,15 @@ func (m *Manager) Run() {
 		}
 		if force || due {
 			m.runOnce(force)
+			force = false
 		}
 		select {
+		case <-m.stopCh:
+			return
 		case <-ticker.C:
+			force = false
 		case <-m.forceCh:
+			force = true
 		}
 		m.mu.Lock()
 		if m.stopped {
@@ -235,12 +246,32 @@ func (m *Manager) runOnce(force bool) {
 // CheckOnce runs one synchronous check pass and returns the failure, if any
 // (driven by the topology scheduler over Bluetooth tether).
 func (m *Manager) CheckOnce() error {
-	m.runOnce(true)
+	m.runOnce(false)
 	state := m.State()
 	if state.Phase == "失败" {
 		return errors.New(state.LastError)
 	}
 	return nil
+}
+
+// NextCheckInterval returns the fast retry cadence while the stored
+// certificate is missing, invalid, mismatched, or within the renewal window.
+func (m *Manager) NextCheckInterval() time.Duration {
+	m.mu.Lock()
+	cfg := m.config
+	now := m.now
+	m.mu.Unlock()
+	if !cfg.Enabled {
+		return CheckInterval
+	}
+	chain, err := m.readChain()
+	if err != nil {
+		return 5 * time.Minute
+	}
+	if _, valid := CertificateValid(chain, cfg.Domain(), now()); !valid {
+		return 5 * time.Minute
+	}
+	return CheckInterval
 }
 
 // updateRecord refreshes the DNSPod A record with the 6 h freshness rule.

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"strings"
 	"time"
 
 	"wheelplay-go/internal/config"
@@ -18,10 +17,6 @@ func setupTopology(cfg *config.Config, manager *domain.Manager, ctrl *controller
 	if !cfg.BtTetherEnabled {
 		return nil
 	}
-	if strings.TrimSpace(cfg.BtTetherDeviceMAC) == "" {
-		logger("bt-tether enabled but no device MAC configured")
-		return nil
-	}
 	tether := topology.NewBtTether(cfg.BtTetherDeviceMAC, func(msg string) { logger("%s", msg) })
 	scheduler := topology.NewRenewScheduler(
 		tether,
@@ -31,6 +26,7 @@ func setupTopology(cfg *config.Config, manager *domain.Manager, ctrl *controller
 		manager.CheckOnce,
 		func(msg string) { logger("%s", msg) },
 	)
+	scheduler.NextInterval = manager.NextCheckInterval
 	go scheduler.Run()
 	return scheduler
 }

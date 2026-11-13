@@ -119,6 +119,7 @@ type Controller struct {
 	phase              string
 	firstTCPTimer      *time.Timer
 	firstTCPGeneration uint64
+	firstTCPAt         time.Time
 	stopCh             chan struct{}
 	touchQueue         *TouchDispatchQueue
 	activeSession      *airplay.Session
@@ -248,6 +249,51 @@ func (c *Controller) Start() bool {
 	return true
 }
 
+// RequestConnection starts the controller or restarts an idle bring-up attempt.
+// It leaves an active AirPlay session and an in-flight AirPlay TCP handshake alone.
+func (c *Controller) RequestConnection() string {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return "连接控制器已关闭，请检查设备服务"
+	}
+	if c.activeSession != nil {
+		c.mu.Unlock()
+		return "CarPlay 已连接，等待画面或继续使用当前会话"
+	}
+	if c.generation == 0 {
+		c.generation = 1
+	}
+	if !c.started {
+		c.started = true
+		generation := c.generation
+		c.mu.Unlock()
+		go c.runWireless(generation)
+		return "正在启动蓝牙与无线 CarPlay 连接"
+	}
+	if c.firstTCPGeneration == c.generation && time.Since(c.firstTCPAt) < FirstTCPTimeout {
+		c.mu.Unlock()
+		return "iPhone 已开始连接 CarPlay，正在等待画面"
+	}
+
+	c.generation++
+	generation := c.generation
+	c.started = true
+	c.recoveryBudget = MaxStartupRetries
+	timer := c.firstTCPTimer
+	c.firstTCPTimer = nil
+	c.firstTCPGeneration = 0
+	c.firstTCPAt = time.Time{}
+	c.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	c.logger("browser requested wireless CarPlay reconnect")
+	c.teardownStack()
+	go c.runWireless(generation)
+	return "正在重新连接蓝牙与无线 CarPlay"
+}
+
 func (c *Controller) stale(generation uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -290,6 +336,12 @@ func (c *Controller) runWireless(generation uint64) {
 	// 4. Bluetooth transport + iAP2 wireless control.
 	c.setStatus(PhaseConnectingBT, "")
 	stream, err := c.opener.Open(c.BluetoothAddress, RFCOMMConnectTimeout)
+	if c.stale(generation) {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		return
+	}
 	if err != nil {
 		c.fail(generation, err.Error(), true)
 		return
@@ -298,6 +350,12 @@ func (c *Controller) runWireless(generation uint64) {
 	c.btStream = stream
 	c.mu.Unlock()
 	btSession, err := iap2.OpenSession(stream, iap2.SessionConfig{}, c.logger)
+	if c.stale(generation) {
+		if btSession != nil {
+			btSession.Close()
+		}
+		return
+	}
 	if err != nil {
 		c.fail(generation, "iAP2 蓝牙链路建立失败: "+err.Error(), true)
 		return
@@ -419,6 +477,7 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 	adapter.OnTCPAcceptedFn = func(s *airplay.Session) {
 		c.mu.Lock()
 		c.firstTCPGeneration = generation
+		c.firstTCPAt = time.Now()
 		if c.firstTCPTimer != nil {
 			c.firstTCPTimer.Stop()
 			c.firstTCPTimer = nil
@@ -451,6 +510,10 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 		c.mu.Lock()
 		if c.activeSession == s {
 			c.activeSession = nil
+			if c.firstTCPGeneration == generation {
+				c.firstTCPGeneration = 0
+				c.firstTCPAt = time.Time{}
+			}
 		}
 		width, height := c.pendingWidth, c.pendingHeight
 		c.pendingWidth, c.pendingHeight = 0, 0
@@ -676,7 +739,7 @@ func (c *Controller) recover(generation uint64, reason string) {
 // fail reports a terminal failure or schedules one retry.
 func (c *Controller) fail(generation uint64, message string, retryable bool) {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.generation != generation {
 		c.mu.Unlock()
 		return
 	}

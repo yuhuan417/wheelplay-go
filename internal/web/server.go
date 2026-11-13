@@ -24,6 +24,10 @@ type Server struct {
 	secure  bool
 	mux     *http.ServeMux
 
+	tlsMu     sync.RWMutex
+	tlsStatus func() map[string]any
+	tlsRenew  func() (string, bool)
+
 	probeHits *int64
 
 	mu     sync.Mutex
@@ -63,11 +67,56 @@ func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 // reports DNS + HTTP checks together).
 func (s *Server) SetProbeCounter(counter *int64) { s.probeHits = counter }
 
+// SetTLSActions exposes live certificate status and an optional renewal action.
+func (s *Server) SetTLSActions(status func() map[string]any, renew func() (string, bool)) {
+	s.tlsMu.Lock()
+	s.tlsStatus, s.tlsRenew = status, renew
+	s.tlsMu.Unlock()
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/tls.json", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "GET only", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(s.session.TLSSummary())
+		summary := s.session.TLSSummary()
+		s.tlsMu.RLock()
+		status := s.tlsStatus
+		s.tlsMu.RUnlock()
+		if status != nil {
+			for key, value := range status() {
+				summary[key] = value
+			}
+		}
+		_ = json.NewEncoder(w).Encode(summary)
+	})
+	s.mux.HandleFunc("/tls/renew", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.checkOrigin(r) {
+			http.Error(w, "Origin rejected", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		s.tlsMu.RLock()
+		renew := s.tlsRenew
+		s.tlsMu.RUnlock()
+		if renew == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"accepted": false, "message": "证书续签服务不可用"})
+			return
+		}
+		message, accepted := renew()
+		if !accepted {
+			w.WriteHeader(http.StatusConflict)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"accepted": accepted, "message": message})
 	})
 	s.mux.HandleFunc("/certificate.crt", func(w http.ResponseWriter, r *http.Request) {
 		cert := s.session.CertificatePEM()
@@ -99,7 +148,7 @@ func (s *Server) registerRoutes() {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy",
-			"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+			"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self' https://v.qq.com https://www.1905.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 		_, _ = w.Write(asset.data)
 	})
 }

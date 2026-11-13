@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -128,6 +129,44 @@ func TestCertificateValid(t *testing.T) {
 	}
 }
 
+func TestManagerNextCheckInterval(t *testing.T) {
+	dir := t.TempDir()
+	manager := NewManager(dir, OwnDomainConfig{Enabled: true, Zone: "example.com", Record: "car"})
+	if got := manager.NextCheckInterval(); got != 5*time.Minute {
+		t.Fatalf("missing certificate interval = %v, want 5m", got)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCertificate := func(notAfter time.Time) {
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "car.example.com"},
+			DNSNames:     []string{"car.example.com"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     notAfter,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		if err := os.WriteFile(dir+"/chain.pem", chain, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCertificate(time.Now().Add(60 * 24 * time.Hour))
+	if got := manager.NextCheckInterval(); got != CheckInterval {
+		t.Fatalf("fresh certificate interval = %v, want %v", got, CheckInterval)
+	}
+	writeCertificate(time.Now().Add(10 * 24 * time.Hour))
+	if got := manager.NextCheckInterval(); got != 5*time.Minute {
+		t.Fatalf("expiring certificate interval = %v, want 5m", got)
+	}
+}
+
 func TestManagerFirstRetryIsOneMinute(t *testing.T) {
 	endpoint := failingDnspod(t)
 	saved := TencentCloudEndpoint
@@ -149,6 +188,36 @@ func TestManagerFirstRetryIsOneMinute(t *testing.T) {
 	manager.mu.Unlock()
 	if delay > 62*time.Second || delay < 55*time.Second {
 		t.Fatalf("first retry must be ~60 s, is %v", delay)
+	}
+}
+
+func TestRequestCheckWakesManagerImmediately(t *testing.T) {
+	manager := NewManager(t.TempDir(), OwnDomainConfig{Enabled: true})
+	go manager.Run()
+	defer manager.Stop()
+
+	waitForFailure := func(previous int) bool {
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			manager.mu.Lock()
+			failures := manager.failures
+			manager.mu.Unlock()
+			if failures > previous {
+				return true
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return false
+	}
+	if !waitForFailure(0) {
+		t.Fatal("manager did not run its initial check")
+	}
+	manager.mu.Lock()
+	previous := manager.failures
+	manager.mu.Unlock()
+	manager.RequestCheck()
+	if !waitForFailure(previous) {
+		t.Fatal("manual check did not wake the manager")
 	}
 }
 
