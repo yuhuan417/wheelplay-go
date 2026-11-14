@@ -472,7 +472,7 @@ func TestSafeArea(t *testing.T) {
 }
 
 func TestDisplaySizeValidation(t *testing.T) {
-	if SanitizeFps(29) != 30 || SanitizeFps(61) != 60 || SanitizeFps(57) != 55 {
+	if SanitizeFps(19) != 20 || SanitizeFps(20) != 20 || SanitizeFps(24) != 24 || SanitizeFps(61) != 60 || SanitizeFps(57) != 55 {
 		t.Fatal("fps sanitize")
 	}
 	if SanitizePhysicalMM(0) != 1 || SanitizePhysicalMM(3000) != 2000 {
@@ -483,6 +483,7 @@ func TestDisplaySizeValidation(t *testing.T) {
 func TestInfoPlistStructure(t *testing.T) {
 	cfg := DefaultConfig("AA:BB:CC:DD:EE:FF")
 	cfg.Hevc = true
+	cfg.Main.MaxFPS = 24
 	out, err := BuildInfoPlist(&cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -511,6 +512,9 @@ func TestInfoPlistStructure(t *testing.T) {
 	disp := displays[0].(*bplist.Dict)
 	if disp.Uint("widthPixels") != 1280 || disp.Uint("heightPixels") != 720 {
 		t.Fatalf("display size: %v", disp)
+	}
+	if disp.Uint("maxFPS") != 24 {
+		t.Fatalf("maxFPS = %d, want 24", disp.Uint("maxFPS"))
 	}
 	if d.StringDict("hevcInfo") == nil {
 		t.Fatal("hevcInfo missing")

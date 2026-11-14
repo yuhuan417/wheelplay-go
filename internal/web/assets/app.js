@@ -153,7 +153,7 @@ function h264CodecCandidate(codecData, width, height) {
   return {
     config: {
       codec: hasDescription ? `avc1.${hex(codecData[1])}${hex(codecData[2])}${hex(codecData[3])}` : 'avc1.42E01E',
-      hardwareAcceleration: 'no-preference',
+      hardwareAcceleration: 'prefer-hardware',
       optimizeForLatency: true,
       ...(hasDescription ? { description: codecData.slice() } : {}),
       ...(width > 0 && height > 0 ? { codedWidth: width, codedHeight: height } : {}),
@@ -201,6 +201,8 @@ export function createWebCodecsReceiver(canvas, {
       reason: String(reason || '').slice(0, 200),
       codec, width, height,
       codecString: lastCodecString,
+      hardwareAccelerationPreference: 'prefer-hardware',
+      hardwareAccelerationActual: 'not-exposed-by-WebCodecs',
       descriptionBytes: lastDescriptionBytes,
       configured,
       decoderState: decoder ? decoder.state : null,
@@ -270,10 +272,9 @@ export function createWebCodecsReceiver(canvas, {
     const candidates = message.codec === 'H265'
       ? hevcCodecCandidates(message.codecData, width, height)
       : [h264CodecCandidate(message.codecData, width, height)];
-    // H.264 is the baseline every WebCodecs browser accepts; probing it would only delay the
-    // first keyframe. HEVC needs the probe because support varies by platform.
-    const probe = message.codec === 'H265' &&
-      typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function';
+    // Probe the requested acceleration mode so the persisted log captures the browser's
+    // support result before configure() is attempted.
+    const probe = typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function';
     for (const candidate of candidates) {
       if (token !== generation) return;
       if (probe) {
@@ -282,10 +283,13 @@ export function createWebCodecsReceiver(canvas, {
           return null;
         });
         if (token !== generation) return;
-        probes.push({ codec: candidate.config.codec, supported: support ? support.supported !== false : false });
+        probes.push({ codec: candidate.config.codec, supported: support ? support.supported !== false : false,
+          hardwareAccelerationRequested: candidate.config.hardwareAcceleration,
+          returnedHardwareAcceleration: support && support.config ? support.config.hardwareAcceleration || null : null });
         if (!support || support.supported === false) continue;
       } else {
-        probes.push({ codec: candidate.config.codec, supported: 'unprobed' });
+        probes.push({ codec: candidate.config.codec, supported: 'unprobed',
+          hardwareAccelerationRequested: candidate.config.hardwareAcceleration });
       }
       let next = null;
       try {
@@ -320,9 +324,12 @@ export function createWebCodecsReceiver(canvas, {
       lastReportAt = reportAt;
       send({ type: 'webcodecs-report', detail: {
         codec, codecString: lastCodecString, configured, decoderState: decoder.state,
+        hardwareAccelerationPreference: 'prefer-hardware',
+        hardwareAccelerationActual: 'not-exposed-by-WebCodecs',
         decodeQueueSize: decoder.decodeQueueSize, width, height, stats: { ...stats },
         lastPtsUs: message.ptsUs, lastFrameBytes: message.data.length,
         lastPaintAgoMs: lastPaintAt ? Math.max(0, Math.round(reportAt - lastPaintAt)) : null,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
       } });
     }
     if (needKeyframe && !message.keyframe) { stats.dropped += 1; return; }
@@ -392,7 +399,7 @@ if (typeof document !== 'undefined') {
     return Boolean(webCodecs && webCodecs.active);
   }
   let socket = null, stopped = true, retry = null, attempts = 0;
-  let width = 1280, height = 720, live = false, lastFrame = 0, lastStatus = 0;
+  let width = 960, height = 748, live = false, lastFrame = 0, lastStatus = 0;
   let heartbeat = null, moveRaf = null, moveDirty = false, moveGeneration = 0, outbox = null;
   let viewportReportTimer = null, lastViewportSignature = '';
   const hideToolbarOption = $('hide-toolbar');
@@ -506,10 +513,8 @@ if (typeof document !== 'undefined') {
       const viewWidth = window.innerWidth || root.clientWidth;
       const viewHeight = window.innerHeight || root.clientHeight;
       const rawScale = window.devicePixelRatio || 1;
-      const maxEdge = Math.max(viewWidth, viewHeight) * rawScale;
-      const scale = maxEdge > 1280 ? rawScale * (1280 / maxEdge) : rawScale;
-      const width = Math.round(viewWidth * scale / 2) * 2;
-      const height = Math.round(viewHeight * scale / 2) * 2;
+      const width = Math.round(viewWidth * rawScale / 2) * 2;
+      const height = Math.round(viewHeight * rawScale / 2) * 2;
       if (width < 320 || height < 240) return;
       const signature = `${width}x${height}`;
       if (signature === lastViewportSignature) return;

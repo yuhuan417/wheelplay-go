@@ -77,11 +77,14 @@ const (
 	ClusterDisplayUUID = "b7e6c5a0-2222-4000-8000-000000000002"
 )
 
-// SanitizeFps clamps to 30..60 and snaps to steps of 5
+// SanitizeFps clamps to 20..60 and snaps to steps of 5.
 // (AirPlayDisplaySettings.sanitizeFps).
 func SanitizeFps(fps int) int {
-	if fps < 30 {
-		fps = 30
+	if fps == 24 {
+		return fps
+	}
+	if fps < 20 {
+		fps = 20
 	}
 	if fps > 60 {
 		fps = 60

@@ -24,9 +24,11 @@ type Server struct {
 	secure  bool
 	mux     *http.ServeMux
 
-	tlsMu     sync.RWMutex
-	tlsStatus func() map[string]any
-	tlsRenew  func() (string, bool)
+	tlsMu      sync.RWMutex
+	tlsStatus  func() map[string]any
+	tlsRenew   func() (string, bool)
+	videoLogMu sync.RWMutex
+	videoLog   func(string)
 
 	probeHits *int64
 
@@ -43,11 +45,12 @@ type browserClient struct {
 	server *Server
 	remote string
 
-	mu               sync.Mutex
-	lastSeen         time.Time
-	firstSeen        bool // connected but no message yet (8 s client timeout)
-	ended            bool
-	touchUnavailable bool
+	mu                sync.Mutex
+	lastSeen          time.Time
+	firstSeen         bool // connected but no message yet (8 s client timeout)
+	ended             bool
+	touchUnavailable  bool
+	videoReportLogged bool
 }
 
 var _ WebVideoConsumer = (*browserClient)(nil)
@@ -66,6 +69,22 @@ func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
 // SetProbeCounter wires the shared connectivity-check counter (the status page
 // reports DNS + HTTP checks together).
 func (s *Server) SetProbeCounter(counter *int64) { s.probeHits = counter }
+
+// SetVideoNegotiationLogger records browser codec negotiation diagnostics.
+func (s *Server) SetVideoNegotiationLogger(logger func(string)) {
+	s.videoLogMu.Lock()
+	s.videoLog = logger
+	s.videoLogMu.Unlock()
+}
+
+func (s *Server) logVideoNegotiation(event string) {
+	s.videoLogMu.RLock()
+	logger := s.videoLog
+	s.videoLogMu.RUnlock()
+	if logger != nil {
+		logger(event)
+	}
+}
 
 // SetTLSActions exposes live certificate status and an optional renewal action.
 func (s *Server) SetTLSActions(status func() map[string]any, renew func() (string, bool)) {
@@ -372,6 +391,7 @@ func (c *browserClient) handleText(data []byte) bool {
 			c.disconnect("无效的控制消息")
 			return false
 		}
+		c.server.logVideoNegotiation(fmt.Sprintf("browser viewport remote=%s reported=%dx%d", c.remote, width, height))
 	case "webcodecs-start":
 		if !c.server.secure {
 			reason := "WebCodecs requires HTTPS; the plain-HTTP listener does not carry video"
@@ -381,9 +401,16 @@ func (c *browserClient) handleText(data []byte) bool {
 			return true
 		}
 		sender.WebCodecs().markAttempted()
+		c.videoReportLogged = false
 		if config := session.Video().Config(); config != nil {
-			log.Printf("browser video requested remote=%s codec=%d size=%dx%d codecData=%d source=%v", c.remote,
-				config.Codec, config.Width, config.Height, len(config.CodecData), session.Video().Performance().Snapshot())
+			codec := "H264"
+			if config.Codec == 2 {
+				codec = "H265"
+			}
+			request := fmt.Sprintf("video negotiation remote=%s codec=%s(%d) size=%dx%d codecData=%d source=%v",
+				c.remote, codec, config.Codec, config.Width, config.Height, len(config.CodecData), session.Video().Performance().Snapshot())
+			log.Print(request)
+			c.server.logVideoNegotiation(request)
 			if !session.Video().Attach(c, config) {
 				log.Printf("browser video attach failed remote=%s", c.remote)
 				return true
@@ -391,7 +418,9 @@ func (c *browserClient) handleText(data []byte) bool {
 			c.OnConfig(config)
 			session.Video().RequestKeyframe(true)
 		} else {
-			log.Printf("browser video requested remote=%s but no valid AirPlay video config exists", c.remote)
+			event := fmt.Sprintf("video negotiation unavailable remote=%s reason=no-valid-AirPlay-video-config", c.remote)
+			log.Print(event)
+			c.server.logVideoNegotiation(event)
 		}
 	case "webcodecs-ready":
 		sender.WebCodecs().setActive(true)
@@ -403,21 +432,33 @@ func (c *browserClient) handleText(data []byte) bool {
 			reason = "decoder unavailable"
 		}
 		if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 4096 {
-			log.Printf("browser video decoder failed remote=%s reason=%q detail=%s", c.remote, reason, detail)
+			event := fmt.Sprintf("video decoder failed remote=%s reason=%q detail=%s", c.remote, reason, detail)
+			log.Print(event)
+			c.server.logVideoNegotiation(event)
 		} else {
-			log.Printf("browser video decoder failed remote=%s reason=%q", c.remote, reason)
+			event := fmt.Sprintf("video decoder failed remote=%s reason=%q", c.remote, reason)
+			log.Print(event)
+			c.server.logVideoNegotiation(event)
 		}
 		sender.WebCodecs().fail(reason)
 		// No fallback transport: the video stays stopped with the error.
 	case "webcodecs-report":
-		if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 4096 {
-			log.Printf("browser video report remote=%s detail=%s", c.remote, detail)
+		if !c.videoReportLogged {
+			if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 4096 {
+				event := fmt.Sprintf("video decoder report remote=%s detail=%s", c.remote, detail)
+				log.Print(event)
+				c.server.logVideoNegotiation(event)
+				c.videoReportLogged = true
+			}
 		}
 	case "webcodecs-unsupported":
 		reason, _ := msg["reason"].(string)
 		if reason == "" || len(reason) > 120 {
 			reason = "VideoDecoder unavailable"
 		}
+		event := fmt.Sprintf("video decoder unsupported remote=%s reason=%q", c.remote, reason)
+		log.Print(event)
+		c.server.logVideoNegotiation(event)
 		sender.WebCodecs().fail("browser unsupported: " + reason)
 	case "touch":
 		raw, _ := msg["contacts"].([]any)

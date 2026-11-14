@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -57,6 +58,29 @@ func main() {
 	logf := func(msg string) { log.Println(msg) }
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatalf("data dir: %v", err)
+	}
+	var videoLogFile *os.File
+	videoLog, err := os.OpenFile(*dataDir+"/video-negotiation.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		logger("video negotiation log unavailable: %s", err.Error())
+	} else {
+		videoLogFile = videoLog
+		defer videoLogFile.Close()
+	}
+	var videoLogMu sync.Mutex
+	logVideoNegotiation := func(event string) {
+		if videoLogFile == nil {
+			return
+		}
+		videoLogMu.Lock()
+		defer videoLogMu.Unlock()
+		if _, err := fmt.Fprintf(videoLogFile, "%s %s\n", time.Now().Format(time.RFC3339), event); err != nil {
+			logger("video negotiation log write failed: %s", err.Error())
+			return
+		}
+		if err := videoLogFile.Sync(); err != nil {
+			logger("video negotiation log sync failed: %s", err.Error())
+		}
 	}
 
 	cfg := config.Load(*dataDir)
@@ -121,10 +145,11 @@ func main() {
 	airCfg.Port = *airplayPort
 	airCfg.DeviceName = *deviceName
 	airCfg.Model = *deviceName
-	airCfg.Hevc = cfg.HEVCEnabled
+	airCfg.Hevc = false
 	airCfg.Main.WidthPixels = displayW
 	airCfg.Main.HeightPixels = displayH
-	airCfg.Main.MaxFPS = cfg.DisplayFPS
+	airCfg.Main.MaxFPS = 24
+	logger("AirPlay display maxFPS=%d", airCfg.Main.MaxFPS)
 	airCfg.Main.DrawOutside = cfg.SafeAreaDrawOutside
 	if safe, ok := cfg.SafeAreas[airplay.SafeAreaKey(displayW, displayH)]; ok {
 		if rect, err := airplay.ParseSafeRect(safe); err == nil {
@@ -214,6 +239,7 @@ func main() {
 			log.Fatalf("http listen: %v", err)
 		}
 		httpServer := web.NewServer(webSession, false)
+		httpServer.SetVideoNegotiationLogger(logVideoNegotiation)
 		go func() { _ = http.Serve(httpLn, httpServer.Handler()) }()
 		servers = append(servers, httpServer)
 	}
@@ -247,6 +273,7 @@ func main() {
 				logger("https listen failed: %s", err.Error())
 			} else {
 				httpsServer := web.NewServer(webSession, true)
+				httpsServer.SetVideoNegotiationLogger(logVideoNegotiation)
 				go func() { _ = http.Serve(httpsLn, httpsServer.Handler()) }()
 				servers = append(servers, httpsServer)
 				tlsListening = true
@@ -413,6 +440,7 @@ func (h *appHooks) ApplyViewport(width, height int) {
 	if !h.cfg.AdaptiveBrowserSize || !config.IsUsableDisplaySize(width, height) {
 		return
 	}
+	width, height = capDisplaySize(width, height)
 	h.ctrl.SetPendingDisplaySize(width, height)
 }
 
@@ -474,9 +502,23 @@ func iap2LoadLocalMfi(pkcs8, cert []byte) (airplay.MfiAuthenticator, error) {
 // measured Tesla browser viewport size.
 func chooseDisplaySize(cfg *config.Config) (int, int) {
 	if cfg.AdaptiveBrowserSize && config.IsUsableDisplaySize(cfg.DisplayLastWidth, cfg.DisplayLastHeight) {
-		return cfg.DisplayLastWidth, cfg.DisplayLastHeight
+		return capDisplaySize(cfg.DisplayLastWidth, cfg.DisplayLastHeight)
 	}
-	return 1182, 920
+	return 960, 748
+}
+
+func capDisplaySize(width, height int) (int, int) {
+	maxEdge := width
+	if height > maxEdge {
+		maxEdge = height
+	}
+	if maxEdge <= 960 {
+		return width, height
+	}
+	scale := 960.0 / float64(maxEdge)
+	width = int(float64(width)*scale/2+0.5) * 2
+	height = int(float64(height)*scale/2+0.5) * 2
+	return width, height
 }
 
 // buildTLSEndpoint generates the local CA + leaf with the needed SANs.
