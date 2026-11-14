@@ -16,7 +16,6 @@
 <h1 id="title">打开即连接 CarPlay</h1>
 <p>打开本页即可显示和操作 CarPlay，无需配对。任何能访问本页的浏览器都视为可信，请只在可信局域网中使用。</p>
 <label class="launch-option" for="hide-toolbar"><input id="hide-toolbar" type="checkbox"><span><strong>连接后隐藏顶部栏</strong><small>显示 iPhone 画面后隐藏顶栏，让画面占满页面；等待画面时保留顶栏，浏览器会记住选择。</small></span></label>
-<label class="launch-option" for="tesla-fullscreen"><input id="tesla-fullscreen" type="checkbox" checked><span><strong>特斯拉全屏</strong><small>默认开启。连接前经腾讯视频和 1905 页面跳转后返回，以隐藏浏览器地址栏；需要车机能访问外网。</small></span></label>
 <p id="certificate-status" class="certificate-status" role="status">正在读取证书状态…</p>
 <details class="secure-setup" id="secure-setup"><summary id="tls-summary">HTTPS 证书与续签</summary><p>普通局域网 HTTP 页面无法使用 WebCodecs 视频。核对证书指纹后，在车机浏览器信任证书，再打开 HTTPS 页面。</p><p id="renewal-status" role="status"></p><button id="renew-certificate" type="button">立即检查并按需续签</button><code id="tls-fingerprint">正在读取…</code><div class="secure-links"><a href="/certificate.crt" download="wheelplay-certificate.crt">下载本地证书</a><a id="https-entry" href="#">打开 HTTPS 页面</a></div><p id="tls-error" role="status"></p></details>
 <form id="connect-form"><button class="primary" id="connect" type="submit"><span id="connect-label">启动显示</span> <!-- Google Material Icons: arrow_forward, Apache-2.0; docs/UPSTREAM.md. --><svg class="material-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z"/></svg></button></form>

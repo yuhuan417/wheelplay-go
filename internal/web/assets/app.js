@@ -393,7 +393,6 @@ if (typeof document !== 'undefined') {
   }
   let socket = null, stopped = true, retry = null, attempts = 0;
   let width = 1280, height = 720, live = false, lastFrame = 0, lastStatus = 0;
-  let teslaFullscreenOffline = false;
   let heartbeat = null, moveRaf = null, moveDirty = false, moveGeneration = 0, outbox = null;
   let viewportReportTimer = null, lastViewportSignature = '';
   const hideToolbarOption = $('hide-toolbar');
@@ -402,34 +401,6 @@ if (typeof document !== 'undefined') {
   hideToolbarOption.addEventListener('change', () => {
     try { window.localStorage.setItem(hideToolbarPreference, String(hideToolbarOption.checked)); } catch (_) {}
   });
-  const teslaFullscreenOption = $('tesla-fullscreen');
-  const teslaFullscreenPreference = 'wheelplay.teslaFullscreen';
-  const teslaFullscreenReturn = new URLSearchParams(location.search).has('www.1905.com');
-  try { teslaFullscreenOption.checked = window.localStorage.getItem(teslaFullscreenPreference) !== 'false'; } catch (_) {
-    teslaFullscreenOption.checked = true;
-  }
-  teslaFullscreenOption.addEventListener('change', () => {
-    try { window.localStorage.setItem(teslaFullscreenPreference, String(teslaFullscreenOption.checked)); } catch (_) {}
-  });
-  async function teslaFullscreenSitesReachable() {
-    const urls = ['https://v.qq.com/favicon.ico', 'https://www.1905.com/favicon.ico'];
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3000);
-    try {
-      await Promise.all(urls.map(url => fetch(url, {
-        mode: 'no-cors', cache: 'no-store', signal: controller.signal,
-      })));
-      return true;
-    } catch (_) {
-      return false;
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-  function teslaFullscreenURL() {
-    return 'https://v.qq.com/search_redirect.html?url=https://www.1905.com/api/redirec.html?redirect_url='
-      + `${location.origin}?www.1905.com`;
-  }
   const pointers = new Map();
   const send = (data, kind) => outbox ? outbox.send(data, kind) : false;
   let renewalSubmitting = false, renewalFeedback = '', renewalPoll = null;
@@ -689,9 +660,6 @@ if (typeof document !== 'undefined') {
       lastViewportSignature = '';
       scheduleViewportReport();
       $('status').textContent = '已连接 · 等待画面';
-      if (teslaFullscreenOffline) {
-        setStatus('特斯拉全屏不可用 · 车机无法访问外网，继续显示普通画面', 8000);
-      }
       send({ type: 'ping' });
       if (!send({ type: 'phone-connect' })) {
         $('phone-connect').disabled = false;
@@ -801,17 +769,9 @@ if (typeof document !== 'undefined') {
     };
     ws.onerror = () => {}; // onclose owns retry and visible error state.
   }
-  $('connect-form').addEventListener('submit', async event => {
+  $('connect-form').addEventListener('submit', event => {
     event.preventDefault();
     $('connect').disabled = true; $('message').textContent = '';
-    if (teslaFullscreenOption.checked && !teslaFullscreenReturn) {
-      if (await teslaFullscreenSitesReachable()) {
-        location.href = teslaFullscreenURL();
-        return;
-      }
-      teslaFullscreenOffline = true;
-      $('message').textContent = '特斯拉全屏需要外网跳转；当前无法访问跳转页面，继续使用普通浏览器画面。';
-    }
     startConnection();
   });
   function startConnection() {
@@ -827,10 +787,6 @@ if (typeof document !== 'undefined') {
     $('phone-connect-message').textContent = '正在主动请求连接蓝牙与 CarPlay…';
   });
   $('disconnect').addEventListener('click', () => disconnect());
-  if (teslaFullscreenReturn) {
-    $('message').textContent = '正在返回 CarPlay 画面…';
-    startConnection();
-  }
   // A separate layer prevents Android Chrome's native video gestures cancelling drags.
   for (const surface of [wcCanvas, touchSurface]) {
   surface.addEventListener('contextmenu', event => event.preventDefault());

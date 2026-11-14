@@ -22,7 +22,7 @@ Android APK 的 Go 移植版，位于独立目录 `~/wheelplay-go`，协议实�
 | 省电待机/通电唤醒 | `internal/radio` | 待机关闭 Wi-Fi/热点/蓝牙，关射频前记录唤醒代次（中途唤醒则中止并恢复射频）；`--power-watch`（opt-in，AP 由 systemd 管理时不要开）断电 20 s 后才待机；唤醒两段式：先 Wi-Fi+蓝牙 → 等 STA 关联（≤10 s）→ 再启动热点 |
 | DNSPod + Let's Encrypt | `internal/domain` | 腾讯云 TC3-HMAC-SHA256 签名 + Describe/Create/Modify/DeleteRecord、`_acme-challenge` TXT（lego DNS-01 自定义 provider）、6 h 检查周期、30 天续签阈值、瞬时失败 60 s→120 s→300 s→600 s / 硬失败 60 s→300 s→900 s→1800 s 退避、访问地址变化重置退避 |
 | 本地 HTTPS CA | `internal/web/tls.go` | RSA-2048 CA（10 年）+ 短期叶子证书（7 天），SAN 含局域网地址/共享 IP/域名，SHA-256 指纹 + `/certificate.crt` 下载 |
-| 显示尺寸记忆 | `internal/config` + `internal/controller` | 会话建立时持久化实际协商尺寸；下次启动按 上次成功会话 → 1280×720；浏览器视口在空闲时立即采用、会话中延后到下次握手；320–8192/偶数/宽高比 0.5–4.0 校验 |
+| 显示尺寸记忆 | `internal/config` + `internal/controller` | 会话建立时持久化实际协商尺寸；下次启动按 上次成功会话 → 1182×920；浏览器视口变化时触发重新协商；320–8192/偶数/宽高比 0.5–4.0 校验 |
 | 触摸合并/重连预算 | `internal/controller` | 连续同签名 move 合并、30 s FirstTCP 看门狗、45 s 交接看门狗、蓝牙回退、5 次启动重试预算 |
 
 未移植（Android 专属）：MediaSession 系统通知、前台服务与 WakeLock、

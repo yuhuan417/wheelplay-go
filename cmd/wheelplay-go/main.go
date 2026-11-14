@@ -107,7 +107,7 @@ func main() {
 		mfi = auth
 	}
 
-	// ---- Display size: viewport → last session → 720p ------------------
+	// ---- Display size: saved session → Tesla browser default ------------
 	displayW, displayH := chooseDisplaySize(&cfg)
 
 	airCfg := airplay.DefaultConfig(identity.DeviceID())
@@ -190,7 +190,7 @@ func main() {
 		}, logf)
 	ctrl.BluetoothAddress = *btAddress
 	// Remember the size the car actually negotiated so the next start does
-	// not fall back to 1280x720.
+	// not fall back to the default display size.
 	ctrl.DisplaySizeSink = func(width, height int) {
 		if !config.IsUsableDisplaySize(width, height) {
 			return
@@ -470,13 +470,13 @@ func iap2LoadLocalMfi(pkcs8, cert []byte) (airplay.MfiAuthenticator, error) {
 	return airplayMfiAdapter{inner: auth}, nil
 }
 
-// chooseDisplaySize implements the display-size memory:
-// known viewport → last successful session → 1280×720.
+// chooseDisplaySize prefers the last successful session and falls back to the
+// measured Tesla browser viewport size.
 func chooseDisplaySize(cfg *config.Config) (int, int) {
 	if cfg.AdaptiveBrowserSize && config.IsUsableDisplaySize(cfg.DisplayLastWidth, cfg.DisplayLastHeight) {
 		return cfg.DisplayLastWidth, cfg.DisplayLastHeight
 	}
-	return 1280, 720
+	return 1182, 920
 }
 
 // buildTLSEndpoint generates the local CA + leaf with the needed SANs.
