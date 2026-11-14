@@ -338,6 +338,72 @@ func TestDisplaySizeMemory(t *testing.T) {
 	}
 }
 
+func TestViewportChangeRestartsCarPlayToRenegotiateDisplay(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 4)
+	uplink := repeatBlockingUplink{entered: entered}
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	ctrl := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, uplink, nil, nil,
+		session, NewSink(session), nil, nil)
+	ctrl.mu.Lock()
+	ctrl.started = true
+	ctrl.generation = 1
+	ctrl.mu.Unlock()
+	go ctrl.runWireless(1)
+	waitForUplinkAttempt := func() {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("controller did not enter the wireless startup sequence")
+		}
+	}
+	waitForUplinkAttempt()
+
+	ctrl.SetPendingDisplaySize(1600, 900)
+	waitForUplinkAttempt()
+	ctrl.mu.Lock()
+	generation := ctrl.generation
+	ctrl.mu.Unlock()
+	if generation != 2 {
+		t.Fatalf("viewport change generation = %d, want restart generation 2", generation)
+	}
+	if cfg.Main.WidthPixels != 1600 || cfg.Main.HeightPixels != 900 {
+		t.Fatalf("advertised display size = %dx%d, want 1600x900", cfg.Main.WidthPixels, cfg.Main.HeightPixels)
+	}
+	if width, height := session.Size(); width != 1600 || height != 900 {
+		t.Fatalf("web display size = %dx%d, want 1600x900", width, height)
+	}
+	ctrl.Close()
+}
+
+func TestUnchangedViewportDoesNotRestartCarPlay(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := NewController(&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil,
+		web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer ctrl.Close()
+	ctrl.mu.Lock()
+	ctrl.started = true
+	ctrl.generation = 7
+	ctrl.mu.Unlock()
+	ctrl.SetPendingDisplaySize(1280, 720)
+	ctrl.mu.Lock()
+	generation := ctrl.generation
+	ctrl.mu.Unlock()
+	if generation != 7 {
+		t.Fatalf("unchanged viewport restarted CarPlay: generation=%d", generation)
+	}
+}
+
 func TestFirstAirPlayTCPStopsStartupWatchdog(t *testing.T) {
 	cfg := airplay.DefaultConfig("device")
 	identity, err := airplay.NewIdentity()

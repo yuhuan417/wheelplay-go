@@ -123,8 +123,6 @@ type Controller struct {
 	stopCh             chan struct{}
 	touchQueue         *TouchDispatchQueue
 	activeSession      *airplay.Session
-	pendingWidth       int
-	pendingHeight      int
 }
 
 // bridgeTransport adapts the AirPlay tunnel bridge to an iAP2 duplex stream.
@@ -461,11 +459,12 @@ func (c *Controller) startAirPlayListener(hotspot HotspotInfo, generation uint64
 		c.mu.Unlock()
 		return nil
 	}
-	listener := airplay.NewListener(c.cfg, c.identity, c.pairings, c.mfi, c.sessionListener(generation), c.media, c.logger)
+	airCfg := *c.cfg
+	listener := airplay.NewListener(&airCfg, c.identity, c.pairings, c.mfi, c.sessionListener(generation), c.media, c.logger)
 	c.airplayLn = listener
 	c.mu.Unlock()
 	go func() {
-		if err := listener.Serve(hotspot.HostAddress, c.cfg.Port); err != nil {
+		if err := listener.Serve(hotspot.HostAddress, airCfg.Port); err != nil {
 			c.logger("airplay listener ended: " + err.Error())
 		}
 	}()
@@ -515,14 +514,7 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 				c.firstTCPAt = time.Time{}
 			}
 		}
-		width, height := c.pendingWidth, c.pendingHeight
-		c.pendingWidth, c.pendingHeight = 0, 0
 		c.mu.Unlock()
-		// A viewport reported during the session is applied once it is safe:
-		// changing the size mid-session would break touch scaling.
-		if width > 0 && height > 0 {
-			c.applyDisplaySize(width, height)
-		}
 	}
 	adapter.OnVideoFrameFn = func(s *airplay.Session) {
 		c.frameRendered.Store(true)
@@ -540,37 +532,50 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 	return adapter
 }
 
-// SetPendingDisplaySize adopts a browser viewport for the next handshake
-// (CarPlayHostActivity.scheduleBrowserDisplaySize). While a session is active
-// the size is applied when it ends, because touch scaling reads the same dims.
+// SetPendingDisplaySize adopts a browser viewport. A changed advertised size
+// requires a fresh AirPlay/iAP2 session so the iPhone reads the new display info.
 func (c *Controller) SetPendingDisplaySize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
 	}
-	c.mu.Lock()
-	if c.activeSession != nil {
-		c.pendingWidth, c.pendingHeight = width, height
-		c.mu.Unlock()
-		return
-	}
-	c.mu.Unlock()
 	c.applyDisplaySize(width, height)
 }
 
 func (c *Controller) applyDisplaySize(width, height int) {
 	c.mu.Lock()
-	if c.activeSession != nil {
-		c.pendingWidth, c.pendingHeight = width, height
+	if c.cfg.Main.WidthPixels == width && c.cfg.Main.HeightPixels == height {
 		c.mu.Unlock()
 		return
 	}
 	c.cfg.Main.WidthPixels = width
 	c.cfg.Main.HeightPixels = height
+	c.cfg.Main.HeightPhysicalMM = airplay.ResolvePhysicalHeightMM(c.cfg.Main.WidthPhysicalMM, width, height)
+	restart := c.started && !c.closed
+	var generation uint64
+	var timer *time.Timer
+	if restart {
+		c.generation++
+		generation = c.generation
+		c.recoveryBudget = MaxStartupRetries
+		timer = c.firstTCPTimer
+		c.firstTCPTimer = nil
+		c.firstTCPGeneration = 0
+		c.firstTCPAt = time.Time{}
+	}
 	c.mu.Unlock()
 	if c.session != nil {
 		c.session.SetSize(width, height)
 	}
-	c.logger(fmt.Sprintf("display size set to %dx%d for the next session", width, height))
+	if !restart {
+		c.logger(fmt.Sprintf("display size set to %dx%d for the next session", width, height))
+		return
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+	c.logger(fmt.Sprintf("browser viewport changed to %dx%d; restarting CarPlay to renegotiate display", width, height))
+	c.teardownStack()
+	go c.runWireless(generation)
 }
 
 // beginHandoff handles the iPhone's disableBluetooth command.
