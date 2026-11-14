@@ -8,3 +8,4 @@
 
 .certificate-status{font-size:14px;margin:16px 0 0;color:#c1cbc5}.secure-setup #renew-certificate{margin:8px 0 16px}
 #phone-connect{pointer-events:auto;position:relative;z-index:2}#phone-connect-message{max-width:560px}
+#video-stats{position:absolute;z-index:2;top:12px;right:12px;display:flex;flex-wrap:wrap;gap:4px 10px;max-width:calc(100% - 24px);padding:7px 9px;border-radius:4px;background:rgba(10,14,16,.82);color:#eef2ef;font:12px/1.35 ui-monospace,monospace;pointer-events:none}#video-stats span{white-space:nowrap}

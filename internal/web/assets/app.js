@@ -382,7 +382,8 @@ export function createWebCodecsReceiver(canvas, {
     ready = false; needKeyframe = true; failed = false; lastTimestamp = 0;
   }
   return { receive, close, get active() { return ready; }, get codec() { return codec; },
-    get width() { return width; }, get height() { return height; } };
+    get codecString() { return lastCodecString; }, get width() { return width; }, get height() { return height; },
+    get stats() { return { ...stats }; } };
 }
 
 if (typeof document !== 'undefined') {
@@ -399,15 +400,44 @@ if (typeof document !== 'undefined') {
     return Boolean(webCodecs && webCodecs.active);
   }
   let socket = null, stopped = true, retry = null, attempts = 0;
+  let phoneConnectionRequested = false;
   let width = 960, height = 748, live = false, lastFrame = 0, lastStatus = 0;
   let heartbeat = null, moveRaf = null, moveDirty = false, moveGeneration = 0, outbox = null;
   let viewportReportTimer = null, lastViewportSignature = '';
   const hideToolbarOption = $('hide-toolbar');
+  const videoStatsOption = $('show-video-stats');
+  const videoStatsOverlay = $('video-stats');
   const hideToolbarPreference = 'wheelplay.hideToolbar';
+  const videoStatsPreference = 'wheelplay.showVideoStats';
+  const decodedFrameTimes = [];
+  let videoStatsTimer = null;
   try { hideToolbarOption.checked = window.localStorage.getItem(hideToolbarPreference) === 'true'; } catch (_) {}
+  try { videoStatsOption.checked = window.localStorage.getItem(videoStatsPreference) === 'true'; } catch (_) {}
+  videoStatsOverlay.hidden = !videoStatsOption.checked;
   hideToolbarOption.addEventListener('change', () => {
     try { window.localStorage.setItem(hideToolbarPreference, String(hideToolbarOption.checked)); } catch (_) {}
   });
+  videoStatsOption.addEventListener('change', () => {
+    try { window.localStorage.setItem(videoStatsPreference, String(videoStatsOption.checked)); } catch (_) {}
+    videoStatsOverlay.hidden = !videoStatsOption.checked;
+    updateVideoStats();
+  });
+  function updateVideoStats() {
+    const now = performance.now();
+    while (decodedFrameTimes.length && decodedFrameTimes[0] < now - 2000) decodedFrameTimes.shift();
+    const frames = decodedFrameTimes.length;
+    const fps = frames > 1
+      ? (frames - 1) * 1000 / (decodedFrameTimes[frames - 1] - decodedFrameTimes[0]) : 0;
+    const snapshot = webCodecs?.stats;
+    const codec = webCodecs?.codec;
+    const codecLabel = codec === 'H265' ? 'HEVC' : codec === 'H264' ? 'H.264' : '等待编码';
+    const codecString = webCodecs?.codecString;
+    $('video-stats-codec').textContent = codecString ? `${codecLabel} · ${codecString}` : codecLabel;
+    $('video-stats-fps').textContent = `${fps.toFixed(1)} fps`;
+    $('video-stats-size').textContent = `${webCodecs?.width || 0}×${webCodecs?.height || 0}`;
+    $('video-stats-decoded').textContent = `解码 ${snapshot?.decoded || 0}`;
+    $('video-stats-dropped').textContent = `丢帧 ${snapshot?.dropped || 0}`;
+  }
   const pointers = new Map();
   const send = (data, kind) => outbox ? outbox.send(data, kind) : false;
   let renewalSubmitting = false, renewalFeedback = '', renewalPoll = null;
@@ -612,6 +642,7 @@ if (typeof document !== 'undefined') {
     stopped = true; release();
     if (outbox) { outbox.close(); outbox = null; }
     clearTimeout(retry); clearInterval(heartbeat);
+    clearInterval(videoStatsTimer); videoStatsTimer = null;
     if (socket) { const old = socket; socket = null; old.close(); }
     cleanupVideoTransports(); setLive(false);
     $('topbar').hidden = false; $('pairing').hidden = false; $('display').hidden = true;
@@ -637,6 +668,9 @@ if (typeof document !== 'undefined') {
       } });
       attempts = 0; lastStatus = Date.now();
       cleanupVideoTransports();
+      decodedFrameTimes.length = 0;
+      clearInterval(videoStatsTimer);
+      videoStatsTimer = setInterval(updateVideoStats, 500);
       webCodecs = createWebCodecsReceiver(wcCanvas, { send,
         onReady: () => {
           if (socket !== ws) return;
@@ -649,8 +683,10 @@ if (typeof document !== 'undefined') {
         onFrame: (frameWidth, frameHeight) => {
           if (socket !== ws) return;
           width = frameWidth; height = frameHeight; lastFrame = Date.now();
+          decodedFrameTimes.push(performance.now());
           wcCanvas.hidden = false;
           setLive(true);
+          updateVideoStats();
         },
         onError: reason => {
           if (socket !== ws) return;
@@ -658,17 +694,24 @@ if (typeof document !== 'undefined') {
         },
       });
       $('message').textContent = '';
-      $('phone-connect').disabled = true;
-      $('phone-connect-message').textContent = '正在主动连接 iPhone；下面显示蓝牙与 CarPlay 的连接阶段。';
       $('pairing').hidden = true; $('display').hidden = false; $('disconnect').hidden = false;
       $('topbar').hidden = false;
       lastViewportSignature = '';
       scheduleViewportReport();
       $('status').textContent = '已连接 · 等待画面';
       send({ type: 'ping' });
-      if (!send({ type: 'phone-connect' })) {
+      if (!phoneConnectionRequested) {
+        $('phone-connect').disabled = true;
+        $('phone-connect-message').textContent = '正在主动连接 iPhone；下面显示蓝牙与 CarPlay 的连接阶段。';
+        if (send({ type: 'phone-connect' })) {
+          phoneConnectionRequested = true;
+        } else {
+          $('phone-connect').disabled = false;
+          $('phone-connect-message').textContent = '连接请求暂未发送，请点击下方按钮重试。';
+        }
+      } else {
         $('phone-connect').disabled = false;
-        $('phone-connect-message').textContent = '连接请求暂未发送，请点击下方按钮重试。';
+        $('phone-connect-message').textContent = '浏览器连接已恢复；CarPlay 连接请求未重复发送。';
       }
       clearInterval(heartbeat);
       heartbeat = setInterval(() => {
@@ -760,7 +803,8 @@ if (typeof document !== 'undefined') {
       if (socket !== ws) return;
       if (outbox) { outbox.close(); outbox = null; }
       cancelMove();
-      socket = null; pointers.clear(); clearInterval(heartbeat); cleanupVideoTransports(); setLive(false);
+      socket = null; pointers.clear(); clearInterval(heartbeat); clearInterval(videoStatsTimer);
+      videoStatsTimer = null; decodedFrameTimes.length = 0; cleanupVideoTransports(); setLive(false);
       if (stopped) return;
       if (++attempts > 8) {
         disconnect(); $('status').textContent = '连接未成功';
@@ -781,13 +825,14 @@ if (typeof document !== 'undefined') {
   });
   function startConnection() {
     $('connect').disabled = true;
-    stopped = false; attempts = 0; connect();
+    stopped = false; attempts = 0; phoneConnectionRequested = false; connect();
   }
   $('phone-connect').addEventListener('click', () => {
     if (!socket || socket.readyState !== WebSocket.OPEN || !send({ type: 'phone-connect' })) {
       $('phone-connect-message').textContent = '浏览器连接已中断，请重新连接后再试。';
       return;
     }
+    phoneConnectionRequested = true;
     $('phone-connect').disabled = true;
     $('phone-connect-message').textContent = '正在主动请求连接蓝牙与 CarPlay…';
   });

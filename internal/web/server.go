@@ -276,6 +276,7 @@ func (s *Server) registerViewer(client *browserClient) {
 	}
 	s.viewer = client
 	s.mu.Unlock()
+	s.logVideoNegotiation(fmt.Sprintf("browser websocket connected remote=%s secure=%t", client.remote, s.secure))
 
 	client.sender = NewStreamSender(
 		// onVideoBacklog: force keyframe request once.
@@ -338,6 +339,7 @@ func (c *browserClient) readLoop() {
 	for {
 		msgType, data, err := c.conn.ReadMessage()
 		if err != nil {
+			c.disconnect(fmt.Sprintf("WebSocket read ended: %v", err))
 			return
 		}
 		c.mu.Lock()
@@ -524,7 +526,7 @@ func (c *browserClient) writeLoop() {
 		}
 		c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if err := c.conn.WriteMessage(msgType, payload); err != nil {
-			c.sender.Close()
+			c.disconnect(fmt.Sprintf("WebSocket write failed: %v", err))
 			return
 		}
 		if binaryFrame {
@@ -550,6 +552,9 @@ func (c *browserClient) disconnect(reason string) {
 	}
 	c.ended = true
 	c.mu.Unlock()
+	event := fmt.Sprintf("browser websocket disconnected remote=%s reason=%q", c.remote, reason)
+	log.Print(event)
+	c.server.logVideoNegotiation(event)
 	if c.sender != nil {
 		c.sender.Close()
 	}

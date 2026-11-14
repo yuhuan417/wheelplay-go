@@ -16,6 +16,7 @@
 <h1 id="title">打开即连接 CarPlay</h1>
 <p>打开本页即可显示和操作 CarPlay，无需配对。任何能访问本页的浏览器都视为可信，请只在可信局域网中使用。</p>
 <label class="launch-option" for="hide-toolbar"><input id="hide-toolbar" type="checkbox"><span><strong>连接后隐藏顶部栏</strong><small>显示 iPhone 画面后隐藏顶栏，让画面占满页面；等待画面时保留顶栏，浏览器会记住选择。</small></span></label>
+<label class="launch-option" for="show-video-stats"><input id="show-video-stats" type="checkbox"><span><strong>显示实时视频状态</strong><small>编码、分辨率、解码帧率、累计解码帧数和丢帧数</small></span></label>
 <p id="certificate-status" class="certificate-status" role="status">正在读取证书状态…</p>
 <details class="secure-setup" id="secure-setup"><summary id="tls-summary">HTTPS 证书与续签</summary><p>普通局域网 HTTP 页面无法使用 WebCodecs 视频。核对证书指纹后，在车机浏览器信任证书，再打开 HTTPS 页面。</p><p id="renewal-status" role="status"></p><button id="renew-certificate" type="button">立即检查并按需续签</button><code id="tls-fingerprint">正在读取…</code><div class="secure-links"><a href="/certificate.crt" download="wheelplay-certificate.crt">下载本地证书</a><a id="https-entry" href="#">打开 HTTPS 页面</a></div><p id="tls-error" role="status"></p></details>
 <form id="connect-form"><button class="primary" id="connect" type="submit"><span id="connect-label">启动显示</span> <!-- Google Material Icons: arrow_forward, Apache-2.0; docs/UPSTREAM.md. --><svg class="material-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z"/></svg></button></form>
@@ -25,6 +26,7 @@
 <section id="display" hidden aria-label="CarPlay 画面">
 <canvas id="wc-canvas" width="0" height="0" aria-label="CarPlay 画面" hidden></canvas>
 <div id="touch-surface" aria-hidden="true"></div>
+<aside id="video-stats" hidden aria-label="实时视频状态"><span id="video-stats-codec">等待编码</span><span id="video-stats-fps">0 fps</span><span id="video-stats-size">0×0</span><span id="video-stats-decoded">解码 0</span><span id="video-stats-dropped">丢帧 0</span></aside>
 <div id="waiting" role="status"><strong>车机已连接</strong><p id="stage">等待 iPhone 画面…</p><button id="phone-connect" class="primary" type="button">重新连接 CarPlay</button><p id="phone-connect-message" class="hint" aria-live="polite">显示端启动时会主动请求连接；这里显示蓝牙和 CarPlay 的当前阶段。</p></div>
 </section>
 </main>
