@@ -2,7 +2,6 @@ package rootnet
 
 import (
 	"fmt"
-	"log"
 	"net"
 	"os/exec"
 	"strings"
@@ -16,35 +15,24 @@ import (
 )
 
 // Probe DNS responder (TeslaWifiProbe.kt): bind an unprivileged UDP :15353,
-// answer the Tesla connectivity-check domains with the shared address, and
-// forward everything else to real upstream resolvers. When the box has a
-// validated uplink the probe names are resolved upstream instead, so the car
-// reaches the real services; the local alias remains the fallback that keeps
-// the car online without one.
+// always answer Tesla, Apple, and Chromium connectivity-check domains with the
+// shared address, and forward other names to real upstream resolvers. HTTP
+// reports online to Tesla, no internet to Apple, and 204 to Chromium.
 
 const dnsProbePort = 15353
 
-// ProbeHosts are every domain the car's connectivity checks use.
+// ProbeHosts are the connectivity-check domains intercepted locally.
 var ProbeHosts = probe.Hosts()
 
 // IsProbeHost reports whether the (lowercased, dot-trimmed) name is a probe.
 func IsProbeHost(name string) bool { return probe.IsProbeHost(name) }
 
-// probeUplinkCache caches the uplink decision so it is not re-evaluated per
-// packet (ProbeUpstreamPreferenceTest).
-const probeUplinkCache = 5 * time.Second
-
 // ProbeDns answers probe queries and forwards the rest.
 type ProbeDns struct {
 	Upstream     []string        // upstream resolver host:port list
 	UpstreamFn   func() []string // refreshed upstream list (takes precedence)
-	UplinkOnline func() bool
-	AccessDomain string // Tesla hostname resolved locally to AccessAddress
-	Counter      *int64 // shared HTTP+DNS probe request counter
-
-	mu           sync.Mutex
-	cachedAt     time.Time
-	cachedOnline bool
+	AccessDomain string          // Tesla hostname resolved locally to AccessAddress
+	Counter      *int64          // shared HTTP+DNS probe request counter
 
 	upstreamMu   sync.Mutex
 	upstreamAt   time.Time
@@ -78,15 +66,6 @@ func (p *ProbeDns) Answer(r *dns.Msg) *dns.Msg {
 	if p.Counter != nil {
 		atomic.AddInt64(p.Counter, 1)
 	}
-	// When Bluetooth PAN is online the car can reach the real probe host over
-	// the AP gateway's uplink/NAT. Offline, resolve it to the AP-local alias.
-	online := p.uplinkOnline()
-	log.Printf("Wi-Fi 联网检测：DNS 查询 %s（上行=%v）", name, online)
-	if online {
-		if reply, ok := p.forward(r); ok {
-			return reply
-		}
-	}
 	return p.localAnswer(r, SharedAddress)
 }
 
@@ -107,21 +86,6 @@ func (p *ProbeDns) localAnswer(r *dns.Msg, address string) *dns.Msg {
 		}
 	}
 	return m
-}
-
-// uplinkOnline reports the cached uplink state.
-func (p *ProbeDns) uplinkOnline() bool {
-	if p.UplinkOnline == nil {
-		return false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if time.Since(p.cachedAt) < probeUplinkCache {
-		return p.cachedOnline
-	}
-	p.cachedOnline = p.UplinkOnline()
-	p.cachedAt = time.Now()
-	return p.cachedOnline
 }
 
 // forward relays the query to the upstream resolvers with a shared 2 s
@@ -180,8 +144,8 @@ type ProbeServer struct {
 }
 
 // StartProbeServer binds the DNS responder on loopback for dnsmasq forwarding.
-func StartProbeServer(upstream func() []string, accessDomain string, port int, uplink func() bool, counter *int64) (*ProbeServer, error) {
-	probeDNS := &ProbeDns{UpstreamFn: upstream, AccessDomain: accessDomain, UplinkOnline: uplink, Counter: counter}
+func StartProbeServer(upstream func() []string, accessDomain string, port int, counter *int64) (*ProbeServer, error) {
+	probeDNS := &ProbeDns{UpstreamFn: upstream, AccessDomain: accessDomain, Counter: counter}
 	pc, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return nil, fmt.Errorf("probe dns: %w", err)

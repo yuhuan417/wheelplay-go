@@ -24,13 +24,23 @@ func TestConnmanAnswerCarriesStatusAndCacheHeaders(t *testing.T) {
 
 func TestEveryProbeNameIsAnswered(t *testing.T) {
 	for _, host := range Hosts() {
-		answer, ok := HTTPAnswer(host, "/")
+		path := "/"
+		if host == AppleHost {
+			path = ApplePath
+		}
+		answer, ok := HTTPAnswer(host, path)
 		if !ok {
 			t.Fatalf("%s must be answered", host)
 		}
 		if host == ChromiumHost {
-			if answer.Status != 200 {
-				t.Fatalf("chromium non-204 path: %+v", answer)
+			if answer.Status != 204 {
+				t.Fatalf("chromium path: %+v", answer)
+			}
+			continue
+		}
+		if host == AppleHost {
+			if answer.Status != 503 || len(answer.Body) != 0 {
+				t.Fatalf("Apple response: %+v", answer)
 			}
 			continue
 		}
@@ -38,8 +48,8 @@ func TestEveryProbeNameIsAnswered(t *testing.T) {
 			t.Fatalf("%s: %+v", host, answer)
 		}
 	}
-	if len(Hosts()) != 8 {
-		t.Fatalf("expected eight names, got %d", len(Hosts()))
+	if len(Hosts()) != 9 {
+		t.Fatalf("expected nine names, got %d", len(Hosts()))
 	}
 }
 
@@ -58,8 +68,8 @@ func TestExtraNamesGetTheOnlinePage(t *testing.T) {
 	}
 }
 
-func TestChromiumCheckIsAnEmpty204(t *testing.T) {
-	for _, path := range []string{"/generate_204", "/gen_204", "/generate_204?x=1"} {
+func TestChromiumHostAlwaysGetsAnEmpty204(t *testing.T) {
+	for _, path := range []string{"/generate_204", "/gen_204", "/generate_204?x=1", "/anything"} {
 		answer, ok := HTTPAnswer("ConnectivityCheck.GStatic.com.", path)
 		if !ok {
 			t.Fatalf("%s must be answered", path)
@@ -68,9 +78,18 @@ func TestChromiumCheckIsAnEmpty204(t *testing.T) {
 			t.Fatalf("%s: %+v", path, answer)
 		}
 	}
-	answer, ok := HTTPAnswer(ChromiumHost, "/other")
-	if !ok || answer.Status != 200 || !bytes.Equal(answer.Body, OnlineBody) {
-		t.Fatalf("other chromium path: %+v %v", answer, ok)
+}
+
+func TestAppleHotspotCheckReportsNoInternet(t *testing.T) {
+	answer, ok := HTTPAnswer(AppleHost, ApplePath+"?x=1")
+	if !ok || answer.Status != 503 || len(answer.Body) != 0 {
+		t.Fatalf("Apple hotspot response: %+v %v", answer, ok)
+	}
+	if _, ok := HTTPAnswer(AppleHost, "/other"); ok {
+		t.Fatal("unrelated Apple paths must not be intercepted")
+	}
+	if !IsProbeHost("connectivitycheck.gstatic.com") {
+		t.Fatal("Chromium connectivity check must remain locally handled")
 	}
 }
 
@@ -89,10 +108,10 @@ func TestStatusPathFallbackForIPAccess(t *testing.T) {
 
 func TestNormalizeHost(t *testing.T) {
 	cases := map[string]string{
-		"WWW.BAIDU.CN:80":                      "www.baidu.cn",
-		"www.qq.com.":                          "www.qq.com",
-		" connectivitycheck.gstatic.com:8080 ": "connectivitycheck.gstatic.com",
-		"":                                     "",
+		"WWW.BAIDU.CN:80":          "www.baidu.cn",
+		"www.qq.com.":              "www.qq.com",
+		" captive.apple.com:8080 ": "captive.apple.com",
+		"":                         "",
 	}
 	for in, want := range cases {
 		if got := NormalizeHost(in); got != want {

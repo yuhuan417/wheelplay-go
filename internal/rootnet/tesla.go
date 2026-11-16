@@ -41,7 +41,6 @@ type Compatibility struct {
 	httpsPort        int
 	httpsReady       bool
 	probeRequests    *int64
-	uplinkOnline     func() bool
 	upstreamOverride []string
 	accessDomain     string
 	wakeCh           chan struct{}
@@ -70,14 +69,6 @@ func (c *Compatibility) SetWebListeners(httpPort, httpsPort int, httpsReady bool
 func (c *Compatibility) SetProbeCounter(counter *int64) {
 	c.mu.Lock()
 	c.probeRequests = counter
-	c.mu.Unlock()
-}
-
-// SetUplinkOnline wires the cached uplink state used by the probe DNS
-// responder: with a working uplink the car resolves the real services.
-func (c *Compatibility) SetUplinkOnline(online func() bool) {
-	c.mu.Lock()
-	c.uplinkOnline = online
 	c.mu.Unlock()
 }
 
@@ -346,7 +337,6 @@ func (c *Compatibility) reconcile() {
 func (c *Compatibility) reconcileProbe() {
 	c.mu.Lock()
 	probe := c.probeSrv
-	uplink := c.uplinkOnline
 	counter := c.probeRequests
 	accessDomain := c.accessDomain
 	override := append([]string{}, c.upstreamOverride...)
@@ -354,7 +344,7 @@ func (c *Compatibility) reconcileProbe() {
 
 	if probe == nil {
 		upstream := func() []string { return UpstreamResolvers(override) }
-		srv, err := StartProbeServer(upstream, accessDomain, dnsProbePort, uplink, counter)
+		srv, err := StartProbeServer(upstream, accessDomain, dnsProbePort, counter)
 		if err != nil {
 			c.mu.Lock()
 			c.status.Ready = false

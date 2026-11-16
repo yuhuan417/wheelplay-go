@@ -18,7 +18,7 @@ Android APK 的 Go 移植版，位于独立目录 `~/wheelplay-go`，协议实�
 | 车机浏览器串流（协议 v1） | `internal/web` + `internal/web/assets` | `/stream` WebSocket：WVC1 视频、ping/status、触摸双槽位、同源 403、busy 单控制器、WebCodecs（仅 HTTPS）、1500 ms 触摸超时、6 s 看门狗 |
 | 音频路由 | `internal/airplay/infoplist.go` | 不声明 CarPlay 音频输出能力；iPhone 音频留在 iPhone 自身或其蓝牙设备，不解码或转发到浏览器 |
 | Tesla 兼容（Root 热点路由） | `internal/rootnet` | `/32` 加到 lo、priority 9000 规则、iptables DNAT 80/443→监听端口、事务 shell（EXIT trap 逆序回滚、`WHEELPLAY_*` 标记）、端口占用预检 |
-| Wi-Fi 联网检测应答 | `internal/probe` + `internal/rootnet` + `internal/web` | 8 个探测名（3 个 ConnMan + baidu/qq/tesla + `connectivitycheck.gstatic.com`）：HTTP 按 Host 应答（46 字节 ConnMan 页 + `X-ConnMan-Status`/`X-Cache`，其余 `online` 页，Chromium `/generate_204` 空 204）；DNS :15353 有上行时转发真实解析（5 s 缓存），失败/无上行返回共享地址；由 dnsmasq 只把这 8 个名字转给 :15353 |
+| Wi-Fi 联网检测应答 | `internal/probe` + `internal/rootnet` + `internal/web` | Tesla 检测名始终本地解析并快速返回在线；`captive.apple.com/hotspot-detect.html` 返回 503；`connectivitycheck.gstatic.com` 统一返回空 204；普通 DNS 仍由 dnsmasq 转发 |
 | 省电待机/通电唤醒 | `internal/radio` | 待机关闭 Wi-Fi/热点/蓝牙，关射频前记录唤醒代次（中途唤醒则中止并恢复射频）；`--power-watch`（opt-in，AP 由 systemd 管理时不要开）断电 20 s 后才待机；唤醒两段式：先 Wi-Fi+蓝牙 → 等 STA 关联（≤10 s）→ 再启动热点 |
 | DNSPod + Let's Encrypt | `internal/domain` | 腾讯云 TC3-HMAC-SHA256 签名 + Describe/Create/Modify/DeleteRecord、`_acme-challenge` TXT（lego DNS-01 自定义 provider）、6 h 检查周期、30 天续签阈值、瞬时失败 60 s→120 s→300 s→600 s / 硬失败 60 s→300 s→900 s→1800 s 退避、访问地址变化重置退避 |
 | 本地 HTTPS CA | `internal/web/tls.go` | RSA-2048 CA（10 年）+ 短期叶子证书（7 天），SAN 含局域网地址/共享 IP/域名，SHA-256 指纹 + `/certificate.crt` 下载 |
@@ -93,23 +93,24 @@ sudo ./wheelplay-go \
 - `--power-watch` 监听外接电源（`/sys/class/power_supply` 的 Mains/USB），断电
   **20 秒**后才进入省电待机；它会 `pkill hostapd` + `rfkill`，所以 AP 由
   systemd 管理时不要开。
-- `--probe-upstream` 可指定探测域名转发用的 DNS（默认自动发现）。
+- `--probe-upstream` 仅在额外将非探测 DNS 名定向到本机探测 DNS 时使用；
+  本项目配置的探测域名始终由本机应答。
 
 - 车机浏览器打开 `http://<设备IP>:8080/`（设置与状态），视频必须走
   `https://<设备IP>:8443/`（WebCodecs 要求安全上下文），在
   `/certificate.crt` 下载根证书并让车机信任。
 - 固定使用 Tesla 模式：启动后自动安装 AP 入站规则，将 `6.6.6.6` 的
   80/443 转到 HTTP/HTTPS 监听端口，无需 Tesla 开关或地址配置。
-- 联网检测始终启用：车机的 8 个探测名在蓝牙公网可用时转发真实解析，
-  不可用时由本机 DNS 应答为 `6.6.6.6`；HTTP 应答按 Host 匹配，
-  `/online/status.html` 作为 IP 直连兜底。dnsmasq
-  必须把这 8 个名字转给 `127.0.0.1#15353`（见 `deploy/dnsmasq.conf`），
+- 联网检测始终启用：Tesla 探测名、`captive.apple.com` 与
+  `connectivitycheck.gstatic.com` 由本机 DNS/HTTP 定向应答；普通 DNS 仍由
+  dnsmasq 转发，盒子自身的 DNS API 和 HTTPS 出站不受影响。HTTP
+  `/online/status.html` 保留 IP 直连兜底。dnsmasq 必须把这些名字转给
+  `127.0.0.1#15353`（见 `deploy/dnsmasq.conf`），
   程序只在回环地址监听探测 DNS。
 - 旧配置中的 `tesla*` 字段和 `tesla_http.json` 不再读取；配置下次保存时会去掉
   `tesla*` 字段。
-- `--probe-upstream 223.5.5.5,119.29.29.29` 可指定转发用上游；不填则自动读
-  `/etc/resolv.conf`、`/run/systemd/resolve/resolv.conf` 和默认网关，并过滤
-  回环地址（避免 dnsmasq→程序→dnsmasq 回环）。
+- 探测 DNS 对未列入探测域名的请求使用系统上游；`--probe-upstream` 可为此
+  特殊场景指定上游。正常的热点客户端 DNS 查询直接由 dnsmasq 处理。
 - DNSPod：`config.json` 的 `ownDomain` 填 `zone`（主域名，如 `example.com`）、
   `record`（主机记录，`car` 或空/`@`）、`secretId`、`secretKey`（腾讯云 API
   密钥，只需 DNSPod 读写解析权限）；域名在 AP 内固定解析到 `6.6.6.6`，
@@ -151,9 +152,9 @@ nmcli 名字含 "hotspot" 的连接。STA 关联检测依次用 `iw`/`wpa_cli`/`
 |---|---|---|
 | AP 接口 / hostapd / SSID 密码 | 创建 `uap0`、启动与保持 hostapd、写入 `vendor_elements` | 只读 `hostapd.conf` 拿 0x5703/0x4301 凭据 |
 | DHCP / 普通 DNS | dnsmasq | 不碰 |
-| 探测域名 DNS | dnsmasq 转发 8 个名字到 `127.0.0.1#15353` | 有上行转发上游、无上行返回共享地址 |
+| 探测域名 DNS | dnsmasq 仅将探测名转给 `127.0.0.1#15353` | 探测名始终本地回答；普通 DNS 仍转发上游 |
 | 探测域名 HTTP | — | 按 Host 返回 ConnMan/online/204 应答 |
-| Tesla 联网检测与访问地址 | 不要重复加规则 | 无上行 DNS 回答 `6.6.6.6`，有上行使用公网解析；仅 AP 入站访问 `6.6.6.6` 转发到本机 |
+| Tesla 联网检测与访问地址 | 不要重复加规则 | 探测域名始终本地回答 `6.6.6.6`；仅 AP 入站访问 `6.6.6.6` 转发到本机 |
 | Tesla HTTPS 访问域名 | AP dnsmasq 用 `address=/域名/6.6.6.6` 本地应答 | 直接回答 `6.6.6.6`；DNSPod A 记录同样更新为 `6.6.6.6` |
 | AP 客户端上外网 | `ip_forward` + MASQUERADE | 不做 |
 | 蓝牙配对 / PAN tether / 轮询 | 环境已有（本项目另有 `btTether`，默认关） | 有外网时跑 DNSPod/ACME |
@@ -188,8 +189,8 @@ go vet ./...
 - 联网检测：`curl http://connman.vn.cloud.tesla.cn/online/status.html` 返回
   200 + `X-ConnMan-Status: online` + 46 字节页面，同时验证了探测 DNS 劫持、
   低位端口映射和状态页三段链路。
-- 只应答 ConnMan 不够：中国市场车机还会探测 baidu/qq/tesla，全部本地应答后
-  才不会判定 Wi-Fi 无外网；有上行时应转发上游，否则车机到不了真实服务。
+- 中国市场车机还会探测 baidu/qq/tesla；这些检测与 ConnMan 一样由本机应答。
+  Apple 检测返回 503，Chromium 检测统一返回空 204。
 
 ## 目录
 

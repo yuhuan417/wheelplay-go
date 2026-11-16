@@ -45,12 +45,11 @@ type browserClient struct {
 	server *Server
 	remote string
 
-	mu                sync.Mutex
-	lastSeen          time.Time
-	firstSeen         bool // connected but no message yet (8 s client timeout)
-	ended             bool
-	touchUnavailable  bool
-	videoReportLogged bool
+	mu               sync.Mutex
+	lastSeen         time.Time
+	firstSeen        bool // connected but no message yet (8 s client timeout)
+	ended            bool
+	touchUnavailable bool
 }
 
 var _ WebVideoConsumer = (*browserClient)(nil)
@@ -195,12 +194,7 @@ func (s *Server) answerProbe(w http.ResponseWriter, r *http.Request) bool {
 	if s.probeHits != nil {
 		atomic.AddInt64(s.probeHits, 1)
 	}
-	log.Printf("Wi-Fi 联网检测：%s %s 来自 %s（Host: %s）", r.Method, r.URL.RequestURI(), r.RemoteAddr, r.Host)
 	w.Header().Set("Cache-Control", "no-store")
-	if answer.Status == http.StatusNoContent {
-		w.WriteHeader(http.StatusNoContent)
-		return true
-	}
 	w.Header().Set("Content-Type", "text/html")
 	if answer.Connman {
 		w.Header().Set(probe.StatusHeader, probe.StatusHeaderValue)
@@ -276,7 +270,6 @@ func (s *Server) registerViewer(client *browserClient) {
 	}
 	s.viewer = client
 	s.mu.Unlock()
-	s.logVideoNegotiation(fmt.Sprintf("browser websocket connected remote=%s secure=%t", client.remote, s.secure))
 
 	client.sender = NewStreamSender(
 		// onVideoBacklog: force keyframe request once.
@@ -403,16 +396,7 @@ func (c *browserClient) handleText(data []byte) bool {
 			return true
 		}
 		sender.WebCodecs().markAttempted()
-		c.videoReportLogged = false
 		if config := session.Video().Config(); config != nil {
-			codec := "H264"
-			if config.Codec == 2 {
-				codec = "H265"
-			}
-			request := fmt.Sprintf("video negotiation remote=%s codec=%s(%d) size=%dx%d codecData=%d source=%v",
-				c.remote, codec, config.Codec, config.Width, config.Height, len(config.CodecData), session.Video().Performance().Snapshot())
-			log.Print(request)
-			c.server.logVideoNegotiation(request)
 			if !session.Video().Attach(c, config) {
 				log.Printf("browser video attach failed remote=%s", c.remote)
 				return true
@@ -444,15 +428,6 @@ func (c *browserClient) handleText(data []byte) bool {
 		}
 		sender.WebCodecs().fail(reason)
 		// No fallback transport: the video stays stopped with the error.
-	case "webcodecs-report":
-		if !c.videoReportLogged {
-			if detail, err := json.Marshal(msg["detail"]); err == nil && len(detail) <= 4096 {
-				event := fmt.Sprintf("video decoder report remote=%s detail=%s", c.remote, detail)
-				log.Print(event)
-				c.server.logVideoNegotiation(event)
-				c.videoReportLogged = true
-			}
-		}
 	case "webcodecs-unsupported":
 		reason, _ := msg["reason"].(string)
 		if reason == "" || len(reason) > 120 {
@@ -514,7 +489,6 @@ func (c *browserClient) handleText(data []byte) bool {
 
 // writeLoop drains the sender to the socket; writes are serialized here.
 func (c *browserClient) writeLoop() {
-	var videoFrames int64
 	for {
 		payload, binaryFrame, ok := c.sender.Drain()
 		if !ok {
@@ -530,12 +504,8 @@ func (c *browserClient) writeLoop() {
 			return
 		}
 		if binaryFrame {
-			if frame, err := ParseWVC1Frame(payload); err == nil {
+			if _, err := ParseWVC1Frame(payload); err == nil {
 				c.sender.WebCodecs().addFrame()
-				videoFrames++
-				if videoFrames == 1 || videoFrames%150 == 0 {
-					log.Printf("browser video frames sent remote=%s count=%d bytes=%d keyframe=%t", c.remote, videoFrames, len(frame.Payload), frame.Keyframe)
-				}
 			} else if cfg, err := ParseWVC1Config(payload); err == nil {
 				_ = cfg
 			}

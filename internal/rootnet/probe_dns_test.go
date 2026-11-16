@@ -56,16 +56,13 @@ func firstA(t *testing.T, msg *dns.Msg) string {
 	return a.A.String()
 }
 
-func TestProbeDnsAnswersLocallyWithoutUplink(t *testing.T) {
-	var calls int
-	p := &ProbeDns{
-		UplinkOnline: func() bool { calls++; return false },
-	}
-	if got := firstA(t, p.Answer(probeQuery("www.baidu.cn."))); got != SharedAddress {
-		t.Fatalf("local answer: %s", got)
-	}
-	if calls != 1 {
-		t.Fatalf("uplink checks: %d", calls)
+func TestProbeDnsAlwaysAnswersLocallyEvenWithUpstream(t *testing.T) {
+	upstream := upstreamServer(t, "93.184.216.34", dns.RcodeSuccess)
+	p := &ProbeDns{Upstream: []string{upstream}}
+	for _, name := range []string{"www.baidu.cn.", "connman.vn.cloud.tesla.cn.", "captive.apple.com.", "connectivitycheck.gstatic.com."} {
+		if got := firstA(t, p.Answer(probeQuery(name))); got != SharedAddress {
+			t.Fatalf("%s local answer: %s", name, got)
+		}
 	}
 }
 
@@ -76,53 +73,9 @@ func TestTeslaAccessDomainAlwaysUsesPublicAlias(t *testing.T) {
 	p := &ProbeDns{
 		AccessDomain: "car.example.com",
 		Upstream:     []string{upstream},
-		UplinkOnline: func() bool { return true },
 	}
 	if got := firstA(t, p.Answer(probeQuery("CAR.EXAMPLE.COM."))); got != AccessAddress {
 		t.Fatalf("local access alias: %s", got)
-	}
-}
-
-func TestProbeDnsUsesPublicAnswerWithUplink(t *testing.T) {
-	upstream := upstreamServer(t, "93.184.216.34", dns.RcodeSuccess)
-	p := &ProbeDns{
-		Upstream:     []string{upstream},
-		UplinkOnline: func() bool { return true },
-	}
-	if got := firstA(t, p.Answer(probeQuery("www.qq.com."))); got != "93.184.216.34" {
-		t.Fatalf("public answer: %s", got)
-	}
-}
-
-func TestProbeDnsFallsBackWhenUpstreamFails(t *testing.T) {
-	upstream := upstreamServer(t, "", dns.RcodeServerFailure)
-	p := &ProbeDns{
-		Upstream:     []string{upstream},
-		UplinkOnline: func() bool { return true },
-	}
-	if got := firstA(t, p.Answer(probeQuery("connman.vn.cloud.tesla.cn."))); got != SharedAddress {
-		t.Fatalf("fallback answer: %s", got)
-	}
-}
-
-func TestProbeDnsCachesTheUplinkDecision(t *testing.T) {
-	var calls int
-	p := &ProbeDns{
-		UplinkOnline: func() bool { calls++; return false },
-	}
-	p.Answer(probeQuery("www.baidu.cn."))
-	p.Answer(probeQuery("www.baidu.cn."))
-	p.Answer(probeQuery("www.baidu.cn."))
-	if calls != 1 {
-		t.Fatalf("decision must be cached for five seconds, checked %d times", calls)
-	}
-	// A stale entry is refreshed.
-	p.mu.Lock()
-	p.cachedAt = time.Now().Add(-6 * time.Second)
-	p.mu.Unlock()
-	p.Answer(probeQuery("www.baidu.cn."))
-	if calls != 2 {
-		t.Fatalf("stale decision must refresh, checked %d times", calls)
 	}
 }
 
@@ -153,6 +106,7 @@ func TestProbeHostsCoverEveryCheckName(t *testing.T) {
 		"www.qq.com":                    true,
 		"www.tesla.cn":                  true,
 		"connectivitycheck.gstatic.com": true,
+		"captive.apple.com":             true,
 	}
 	for name := range want {
 		if !IsProbeHost(name) {
@@ -165,7 +119,7 @@ func TestProbeHostsCoverEveryCheckName(t *testing.T) {
 }
 
 func TestProbeServerBindsLoopbackAndAnswers(t *testing.T) {
-	server, err := StartProbeServer(nil, "car.example.com", 0, nil, nil)
+	server, err := StartProbeServer(nil, "car.example.com", 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +145,7 @@ func TestProbeServerReportsOccupiedPort(t *testing.T) {
 	}
 	defer pc.Close()
 	port := pc.LocalAddr().(*net.UDPAddr).Port
-	server, err := StartProbeServer(nil, "", port, nil, nil)
+	server, err := StartProbeServer(nil, "", port, nil)
 	if err == nil {
 		server.Stop()
 		t.Fatal("occupied DNS port must report startup failure")

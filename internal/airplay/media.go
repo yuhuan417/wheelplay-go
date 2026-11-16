@@ -5,7 +5,6 @@ import (
 	"net"
 	"strconv"
 	"sync"
-	"sync/atomic"
 
 	"wheelplay-go/internal/bplist"
 )
@@ -112,7 +111,6 @@ type screenListenerEntry struct {
 	mu         sync.Mutex
 	stream     *ScreenStream
 	firstFrame sync.Once
-	frameCount atomic.Uint64
 }
 
 func (l *screenListenerEntry) acceptLoop() {
@@ -170,14 +168,6 @@ func (l *screenListenerEntry) OnConfig(codecData []byte) {
 
 // OnFrame forwards a decrypted frame and renders diagnostics.
 func (l *screenListenerEntry) OnFrame(frame *ScreenFrame) {
-	count := l.frameCount.Add(1)
-	if count == 1 {
-		l.engine.logger(fmt.Sprintf("airplay screen first frame type=%d bytes=%d keyframe=%t pts=%d",
-			l.streamType, len(frame.AnnexB), frame.Keyframe, frame.PtsUs))
-	} else if count%30 == 0 {
-		l.engine.logger(fmt.Sprintf("airplay screen frames type=%d count=%d latest-bytes=%d keyframe=%t",
-			l.streamType, count, len(frame.AnnexB), frame.Keyframe))
-	}
 	l.engine.sink.OnVideoFrame(l.streamType, frame)
 }
 

@@ -32,8 +32,10 @@ hostapd -B /etc/hostapd/hostapd.conf
 ### dnsmasq
 
 保留现有 AP 的 DHCP/DNS 配置，并安装 [`dnsmasq-probes.conf`](dnsmasq-probes.conf)
-为 `/etc/dnsmasq.d/wheelplay-probes.conf`。8 个探测域名及配置的 Tesla HTTPS
-访问域名固定由 dnsmasq 本地回答为 `6.6.6.6`，使用 `address=/域名/6.6.6.6`；只有 8 个联网探测域名转发给程序的 `127.0.0.1#15353`。
+为 `/etc/dnsmasq.d/wheelplay-probes.conf`。Tesla、Apple 和 Chromium 联网检测域名
+转发给程序的 `127.0.0.1#15353` 并由本机应答。配置的 Tesla HTTPS 访问域名由
+dnsmasq 本地回答为 `6.6.6.6`，使用 `address=/域名/6.6.6.6`。普通 DNS 仍走
+dnsmasq 上游，因此盒子自身 DNS API 和 HTTPS 出站不受探测应答规则影响。
 
 ```bash
 dnsmasq --test && systemctl restart dnsmasq
@@ -88,10 +90,13 @@ cp config.example.json /var/lib/wheelplay/config.json
 $EDITOR /var/lib/wheelplay/config.json
 ```
 
-程序固定使用 Tesla 模式：蓝牙公网在线时 8 个探测域名转发真实解析；离线时
-统一回答 `6.6.6.6`。`ownDomain` 访问域名在 AP 内固定解析到 `6.6.6.6`；
-仅 AP 入站的 TCP/80、443 分别转到本机 HTTP/HTTPS listener。
-无需 Tesla 开关。dnsmasq 的 8 条探测域名转发规则和访问域名本地应答规则必须保留。
+探测域名由本机始终应答：Tesla 检测返回在线页面，Apple 的
+`captive.apple.com/hotspot-detect.html` 返回 HTTP 503，Chromium 的
+`connectivitycheck.gstatic.com` 返回空 HTTP 204。普通 DNS 继续由 dnsmasq 查询
+其上游；盒子自身 DNS API、ACME 和其他 HTTPS 出站保持原有路由。
+`ownDomain` 访问域名在 AP 内固定解析到 `6.6.6.6`；仅 AP 入站的 TCP/80、443
+分别转到本机 HTTP/HTTPS listener。dnsmasq 的探测域名转发规则和访问域名本地
+应答规则必须保留。
 `6.6.6.6` 是 AP 入站规则匹配的访问别名，不会加到网卡。
 
 关键项：
@@ -102,6 +107,16 @@ $EDITOR /var/lib/wheelplay/config.json
 | `ownDomain` | 按需 | `zone` + `record` 配访问域名，填 `secretId`、`secretKey` 和可选 `email` 后启用 DNSPod/ACME；A 记录设置为 `6.6.6.6` |
 
 ### systemd
+
+WheelPlay 的程序日志只保留核心错误；systemd journal 的历史上限由
+[`journald-wheelplay.conf`](journald-wheelplay.conf) 限制为 64 MiB（运行时 16 MiB），
+并保留最近 7 天。
+
+```bash
+install -D -m 644 journald-wheelplay.conf /etc/systemd/journald.conf.d/20-wheelplay-limits.conf
+systemctl restart systemd-journald
+journalctl --vacuum-size=64M
+```
 
 ```bash
 install -m 755 wheelplay-go /usr/local/bin/
@@ -118,7 +133,8 @@ systemctl enable --now wheelplay-go
 
 - AP 由系统管理时**不要**传 `--manage-hotspot`。
 - 不要传 `--power-watch`：它会在待机时 `pkill hostapd` + `rfkill`，与 systemd 冲突。
-- 需要固定探测转发上游时加 `--probe-upstream 223.5.5.5,119.29.29.29`。
+- 只有把额外的非探测 DNS 名也定向到本机探测 DNS 时，才需要配置
+  `--probe-upstream`；正常热点 DNS 仍由 dnsmasq 处理。
 
 ## 3. 验证
 
@@ -130,7 +146,7 @@ iptables -t nat -S | grep wheelplay
 curl -sS -H 'Host: connman.vn.cloud.tesla.cn' http://6.6.6.6/online/status.html
 # 期望 200 + X-ConnMan-Status: online + 46 字节
 
-# 探测 DNS：tether 在线返回公网地址，离线时返回 6.6.6.6
+# 探测 DNS：Tesla、Apple 和 Chromium 探测名都返回 AP 本地别名
 dig @192.168.50.1 www.qq.com +short
 dig @192.168.50.1 connman.vn.cloud.tesla.cn +short
 
@@ -140,10 +156,10 @@ journalctl -u wheelplay-go -f | grep -E 'Wi-Fi 联网检测|iap2|DNSPod|uplink'
 
 ## 4. 常见问题
 
-- **探测域名 SERVFAIL**：确认 `127.0.0.1:15353` 在监听、dnsmasq 的 8 行
+- **探测域名 SERVFAIL**：确认 `127.0.0.1:15353` 在监听、dnsmasq 的探测域名
   `server=` 已生效，并检查 dnsmasq 日志和回环防火墙规则。
-- **tether 在线但车机说无外网**：先查 NAT/`ip_forward`，再确认程序日志里
-  `uplink: available` 与 `Wi-Fi 联网检测：DNS 查询 …（上行=true）`。
+- **Tesla 仍显示 Wi-Fi 无网络**：确认本地探测 DNS 地址为 `6.6.6.6`，HTTP
+  `/online/status.html` 返回 200 和 `X-ConnMan-Status: online`。
 - **iPhone 不加入热点**：核对 hostapd 的 SSID/密码、`vendor_elements`、BSSID；
   程序日志会打印 0x4300 的 wireless 可用性与 0x5702 请求次数。
 - **Tesla 路由未就绪**：确认 AP 接口名（程序支持 `uap*`/`ap*`/`wlan*`/`wlp*`）、

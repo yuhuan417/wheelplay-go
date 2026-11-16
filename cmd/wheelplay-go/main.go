@@ -27,6 +27,7 @@ import (
 	"wheelplay-go/internal/airplay"
 	"wheelplay-go/internal/config"
 	"wheelplay-go/internal/controller"
+	"wheelplay-go/internal/corelog"
 	"wheelplay-go/internal/domain"
 	"wheelplay-go/internal/radio"
 	"wheelplay-go/internal/rootnet"
@@ -54,6 +55,7 @@ func main() {
 	_ = flag.Bool("acme-staging", false, "use the Let's Encrypt staging directory")
 	flag.Parse()
 
+	log.SetOutput(corelog.Writer{Destination: os.Stderr})
 	logger := func(format string, args ...any) { log.Printf(format, args...) }
 	logf := func(msg string) { log.Println(msg) }
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
@@ -69,12 +71,24 @@ func main() {
 	}
 	var videoLogMu sync.Mutex
 	logVideoNegotiation := func(event string) {
-		if videoLogFile == nil {
+		record := corelog.ErrorRecord(event)
+		if videoLogFile == nil || record == nil {
 			return
 		}
 		videoLogMu.Lock()
 		defer videoLogMu.Unlock()
-		if _, err := fmt.Fprintf(videoLogFile, "%s %s\n", time.Now().Format(time.RFC3339), event); err != nil {
+		line := []byte(time.Now().Format(time.RFC3339) + " " + string(record) + "\n")
+		if stat, err := videoLogFile.Stat(); err == nil && stat.Size()+int64(len(line)) > 1<<20 {
+			if err := videoLogFile.Truncate(0); err != nil {
+				logger("video negotiation log truncate failed: %s", err.Error())
+				return
+			}
+			if _, err := videoLogFile.Seek(0, 0); err != nil {
+				logger("video negotiation log seek failed: %s", err.Error())
+				return
+			}
+		}
+		if _, err := videoLogFile.Write(line); err != nil {
 			logger("video negotiation log write failed: %s", err.Error())
 			return
 		}
@@ -294,12 +308,6 @@ func main() {
 	compat := rootnet.NewCompatibility(rootnet.NewShellRunner())
 	compat.SetAccessDomain(domainCfg.Domain())
 	compat.SetProbeCounter(&probeRequests)
-	// Connectivity checks resolve upstream only while an uplink is usable;
-	// otherwise the local alias keeps the car from falling back to LTE.
-	uplinkMonitor := rootnet.NewUplinkMonitor(logf)
-	compat.SetUplinkOnline(uplinkMonitor.Online)
-	uplinkStop := make(chan struct{})
-	go uplinkMonitor.Run(uplinkStop)
 	if *probeUpstream != "" {
 		compat.SetProbeUpstream(strings.Split(*probeUpstream, ","))
 	}
@@ -399,7 +407,6 @@ func main() {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 	logger("shutting down")
-	close(uplinkStop)
 	if powerStop != nil {
 		close(powerStop)
 	}

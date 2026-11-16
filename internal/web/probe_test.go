@@ -46,18 +46,28 @@ func TestConnmanCheckIsAnsweredByHost(t *testing.T) {
 func TestEveryCheckNameGetsTheRightBody(t *testing.T) {
 	server, _ := probeServer(t)
 	for _, host := range probe.Hosts() {
-		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/anything", nil)
+		path := "/anything"
+		if host == probe.AppleHost {
+			path = probe.ApplePath
+		}
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+path, nil)
 		req.Host = host
 		rec := httptest.NewRecorder()
 		server.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s status: %d", host, rec.Code)
-		}
 		if host == probe.ChromiumHost {
-			if !strings.Contains(rec.Body.String(), "online") {
-				t.Fatalf("%s body: %q", host, rec.Body.String())
+			if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+				t.Fatalf("%s response: %d %q", host, rec.Code, rec.Body.String())
 			}
 			continue
+		}
+		if host == probe.AppleHost {
+			if rec.Code != http.StatusServiceUnavailable || rec.Body.Len() != 0 {
+				t.Fatalf("%s response: %d %q", host, rec.Code, rec.Body.String())
+			}
+			continue
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status: %d", host, rec.Code)
 		}
 		if rec.Body.Len() == 0 {
 			t.Fatalf("%s: empty body", host)
@@ -65,17 +75,27 @@ func TestEveryCheckNameGetsTheRightBody(t *testing.T) {
 	}
 }
 
-func TestChromiumGenerate204IsEmpty(t *testing.T) {
+func TestChromiumHostAlwaysReturnsEmpty204(t *testing.T) {
 	server, _ := probeServer(t)
-	req := httptest.NewRequest(http.MethodGet, "http://connectivitycheck.gstatic.com/generate_204", nil)
-	req.Host = "connectivitycheck.gstatic.com"
+	for _, path := range []string{"/generate_204", "/gen_204", "/anything"} {
+		req := httptest.NewRequest(http.MethodGet, "http://connectivitycheck.gstatic.com"+path, nil)
+		req.Host = "connectivitycheck.gstatic.com"
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
+			t.Fatalf("%s response: %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestAppleHotspotCheckReturnsServiceUnavailable(t *testing.T) {
+	server, _ := probeServer(t)
+	req := httptest.NewRequest(http.MethodGet, "http://captive.apple.com/hotspot-detect.html", nil)
+	req.Host = "captive.apple.com"
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("status: %d", rec.Code)
-	}
-	if rec.Body.Len() != 0 {
-		t.Fatalf("204 must have an empty body")
+	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "Success") {
+		t.Fatalf("response: %d %q", rec.Code, rec.Body.String())
 	}
 }
 

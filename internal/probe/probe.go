@@ -1,11 +1,14 @@
 // Package probe holds the connectivity checks a Tesla (and its browser) makes
-// and the answers served locally when the box has no uplink. It is the Go port
-// of TeslaWifiProbe.kt: the same names, bodies, headers and Host matching rules
-// are used by the DNS responder (internal/rootnet) and the HTTP listeners
-// (internal/web).
+// and the answers served locally regardless of the box's uplink. Apple checks
+// report no internet so the iPhone can use cellular while retaining CarPlay.
+// The DNS responder (internal/rootnet) and HTTP listeners (internal/web) share
+// the same host matching rules.
 package probe
 
-import "strings"
+import (
+	"net"
+	"strings"
+)
 
 const (
 	// StatusPath is ConnMan's documented status page; kept as a fallback for
@@ -18,9 +21,9 @@ const (
 	CacheHeader       = "X-Cache"
 	CacheHeaderValue  = "Hit from cloudfront"
 
-	// ChromiumHost is the browser's own check; only its 204 paths are answered
-	// with an empty response.
-	ChromiumHost = "connectivitycheck.gstatic.com"
+	AppleHost     = "captive.apple.com"
+	ApplePath     = "/hotspot-detect.html"
+	ChromiumHost  = "connectivitycheck.gstatic.com"
 )
 
 // ConnmanHosts are the names Tesla's ConnMan builds probe.
@@ -40,11 +43,6 @@ var ExtraProbeHosts = []string{
 	"www.tesla.cn",
 }
 
-var chromiumPaths = map[string]bool{
-	"/generate_204": true,
-	"/gen_204":      true,
-}
-
 // ConnmanStatusBody is the exact 46-byte page served by /online/status.html,
 // including the trailing blank line.
 var ConnmanStatusBody = []byte("<html>\n<head>\n</head>\n<body>\n</body>\n</html>\n\n")
@@ -55,9 +53,10 @@ var OnlineBody = []byte("<html><body>online</body></html>\n")
 
 // Hosts returns every name answered locally, in a stable order.
 func Hosts() []string {
-	out := make([]string, 0, len(ConnmanHosts)+len(ExtraProbeHosts)+1)
+	out := make([]string, 0, len(ConnmanHosts)+len(ExtraProbeHosts)+2)
 	out = append(out, ConnmanHosts...)
 	out = append(out, ExtraProbeHosts...)
+	out = append(out, AppleHost)
 	out = append(out, ChromiumHost)
 	return out
 }
@@ -86,7 +85,7 @@ func IsConnmanHost(name string) bool {
 // normalized (case, trailing dot); a port is not part of a DNS name.
 func IsProbeHost(name string) bool {
 	name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
-	if name == ChromiumHost {
+	if name == AppleHost || name == ChromiumHost {
 		return true
 	}
 	for _, h := range ConnmanHosts {
@@ -117,19 +116,21 @@ func HTTPAnswer(hostHeader, path string) (Answer, bool) {
 	switch {
 	case IsConnmanHost(host):
 		return Answer{Status: 200, Body: ConnmanStatusBody, Connman: true}, true
-	case host == ChromiumHost:
+	case host == AppleHost:
 		clean := path
 		if i := strings.IndexByte(clean, '?'); i >= 0 {
 			clean = clean[:i]
 		}
-		if chromiumPaths[clean] {
-			return Answer{Status: 204}, true
+		if clean == ApplePath {
+			return Answer{Status: 503}, true
 		}
-		return Answer{Status: 200, Body: OnlineBody}, true
+		return Answer{}, false
+	case host == ChromiumHost:
+		return Answer{Status: 204}, true
 	case isExtraHost(host):
 		return Answer{Status: 200, Body: OnlineBody}, true
 	}
-	if strings.HasPrefix(path, StatusPath) {
+	if net.ParseIP(host) != nil && path == StatusPath {
 		return Answer{Status: 200, Body: ConnmanStatusBody, Connman: true}, true
 	}
 	return Answer{}, false

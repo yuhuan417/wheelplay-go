@@ -56,7 +56,7 @@ export function createControlOutbox(socket, {
           else if (touches.length < 64) touches.push({ kind, json });
           else { fail(); return false; }
         } else if (['webcodecs-start', 'webcodecs-ready', 'webcodecs-keyframe',
-          'webcodecs-fallback', 'webcodecs-unsupported', 'webcodecs-report', 'phone-connect'].includes(data.type)) {
+          'webcodecs-fallback', 'webcodecs-unsupported', 'phone-connect'].includes(data.type)) {
           if (signals.length >= 8 || json.length > 32768) { fail(); return false; }
           signals.push(json);
         } else return false;
@@ -171,7 +171,7 @@ export function createWebCodecsReceiver(canvas, {
   let generation = 0, ready = false, needKeyframe = true, failed = false;
   let codec = 'H264', width = 0, height = 0, context = null;
   let lastTimestamp = 0, lastPaintAt = 0, watchdog = null;
-  let lastCodecString = '', lastDescriptionBytes = 0, lastPtsUs = 0, lastFrameBytes = 0, lastReportAt = 0;
+  let lastCodecString = '', lastDescriptionBytes = 0, lastPtsUs = 0, lastFrameBytes = 0;
   const probes = [];
   const stats = { configs: 0, frames: 0, keyframes: 0, deltas: 0, dropped: 0, decoded: 0, errors: 0 };
 
@@ -265,7 +265,6 @@ export function createWebCodecsReceiver(canvas, {
     const token = ++generation;
     closeDecoder(); stopWatchdog();
     failed = false; ready = false; needKeyframe = true;
-    lastReportAt = 0;
     codec = message.codec; width = message.width || 0; height = message.height || 0;
     usesDescription = false;
     stats.configs += 1; probes.length = 0; lastCodecString = ''; lastDescriptionBytes = 0;
@@ -319,19 +318,6 @@ export function createWebCodecsReceiver(canvas, {
     if (failed || !configured || !decoder) return;
     stats.frames += 1;
     if (message.keyframe) stats.keyframes += 1; else stats.deltas += 1;
-    const reportAt = now();
-    if (reportAt - lastReportAt >= 5000) {
-      lastReportAt = reportAt;
-      send({ type: 'webcodecs-report', detail: {
-        codec, codecString: lastCodecString, configured, decoderState: decoder.state,
-        hardwareAccelerationPreference: 'prefer-hardware',
-        hardwareAccelerationActual: 'not-exposed-by-WebCodecs',
-        decodeQueueSize: decoder.decodeQueueSize, width, height, stats: { ...stats },
-        lastPtsUs: message.ptsUs, lastFrameBytes: message.data.length,
-        lastPaintAgoMs: lastPaintAt ? Math.max(0, Math.round(reportAt - lastPaintAt)) : null,
-        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-      } });
-    }
     if (needKeyframe && !message.keyframe) { stats.dropped += 1; return; }
     if (message.keyframe) needKeyframe = false;
     const data = usesDescription ? annexBToAvcc(message.data) : message.data;

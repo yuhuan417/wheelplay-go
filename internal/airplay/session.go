@@ -177,7 +177,6 @@ func (s *Session) handle(req *Request) bool {
 	if len(req.Path) > 0 {
 		path = req.Path
 	}
-	s.logger(fmt.Sprintf("airplay rtsp: %s %s", method, path))
 	lowerPath := lower(path)
 	switch {
 	case method == "SETUP":

@@ -12,7 +12,7 @@
 | 蓝牙 PAN 上行 | 已配对并信任的 iPhone；接口 `bnep0` | 当前已连接，盒子地址 `172.20.10.2/28`，默认路由经 `172.20.10.1` |
 | AP 出网 | `192.168.50.0/24` 经 `bnep0` MASQUERADE | `ip_forward=1`，NAT 规则已装，盒子已能 ping 通公网 IP |
 
-`192.168.60.1` 是 USB 管理地址，AP 网关为 `192.168.50.1`。车机探测域名在蓝牙公网在线时走公网 DNS/上行，离线时解析到 `6.6.6.6` 并由本机应答。carplay 访问域名始终在 AP 内解析到 `6.6.6.6`；AP 入站 TCP/80、443 转到本机服务。USB 管理网、AP 子网和蓝牙上行是三条独立链路。
+`192.168.60.1` 是 USB 管理地址，AP 网关为 `192.168.50.1`。Tesla、Apple 与 Chromium 探测域名在 AP 内始终解析到 `6.6.6.6` 并由本机应答；普通 DNS 仍经 dnsmasq 上游。CarPlay 访问域名始终在 AP 内解析到 `6.6.6.6`；AP 入站 TCP/80、443 转到本机服务。USB 管理网、AP 子网和蓝牙上行是三条独立链路。
 
 ## 与期望参数的差异
 
@@ -20,7 +20,7 @@
 
 实机 dnsmasq 的 DHCP 池是 `192.168.50.10`–`192.168.50.200`，与仓库样例 `deploy/dnsmasq.conf` 中的 `.50`–`.150` 不同。仓库的 `deploy/hostapd.conf` 也使用 `uap0` 和另一组 AP 凭据，不能原样覆盖实机配置。
 
-实机 `/etc/dnsmasq.d/v200ai-ap.conf` 目前没有 Tesla 联网检测域名的 8 条 `server=` 转发规则。接入 WheelPlay-Go 时需要把这些规则合并到实机的 `wlan0` dnsmasq 配置中；不要直接安装仓库样例覆盖 DHCP/AP 参数。探测 DNS 应转发至 `127.0.0.1#15353`，普通 DNS 仍由 dnsmasq 负责。
+实机 `/etc/dnsmasq.d/v200ai-ap.conf` 目前没有探测域名的 `server=` 转发规则。接入 WheelPlay-Go 时需要将 Tesla、Apple 和 Chromium 检测域名的规则合并到实机 `wlan0` dnsmasq 配置中；不要直接安装仓库样例覆盖 DHCP/AP 参数。探测 DNS 应转发至 `127.0.0.1#15353`，普通 DNS 仍由 dnsmasq 负责。
 
 ## USB OTG 与 SSH
 
@@ -90,9 +90,9 @@ tail -50 /var/log/bt-tether.log
 
 盒子系统服务已占用 USB NCM、`wlan0` AP、两个 dnsmasq 实例和蓝牙 PAN。部署 WheelPlay-Go 时沿用现有接口与服务，不要再创建 `uap0`、替换 USB gadget、启用第二个 hostapd 或重复安装 NAT 规则。
 
-需要单独补齐 Tesla 探测域名的 dnsmasq 定向转发。仓库样例 [`dnsmasq.conf`](dnsmasq.conf) 中的 8 个 `server=/域名/127.0.0.1#15353` 项合并进 `/etc/dnsmasq.d/v200ai-ap.conf`，同时保留其实机 `wlan0`、DHCP 地址池、网关和 DNS 配置。访问域名则使用 `address=/car.example.com/6.6.6.6` 本地应答，将 `car.example.com` 替换为 `ownDomain.zone` + `ownDomain.record` 组成的域名；不要把访问域名转发到探测 DNS。确认 WheelPlay-Go 的探测 DNS 监听 `127.0.0.1:15353`，然后只重载 dnsmasq AP 实例。
+需要单独补齐联网检测域名的 dnsmasq 定向转发。仓库样例 [`dnsmasq.conf`](dnsmasq.conf) 中的 `server=/域名/127.0.0.1#15353` 项合并进 `/etc/dnsmasq.d/v200ai-ap.conf`，同时保留其实机 `wlan0`、DHCP 地址池、网关和 DNS 配置。访问域名则使用 `address=/car.example.com/6.6.6.6` 本地应答，将 `car.example.com` 替换为 `ownDomain.zone` + `ownDomain.record` 组成的域名；不要把访问域名转发到探测 DNS。确认 WheelPlay-Go 的探测 DNS 监听 `127.0.0.1:15353`，然后只重载 dnsmasq AP 实例。
 
-WheelPlay-Go 在蓝牙 PAN 离线时将 8 个联网检测域名回答为 `6.6.6.6`；在线时把这些域名转发给公网 DNS。配置的 carplay 访问域名在 AP 内始终回答为 `6.6.6.6`。仅从 AP 接口进入的 `6.6.6.6:80/443` 会 DNAT 到盒子的 AP 地址与 HTTP/HTTPS 监听端口；`6.6.6.6` 不会加到网卡，也不会开放到其他接口。其它目标地址由 AP 默认网关经蓝牙 PAN 的 NAT 转发到公网。
+WheelPlay-Go 始终将 Tesla、Apple 和 Chromium 联网检测域名回答为 `6.6.6.6`；HTTP 分别报告 Tesla 在线、Apple 无互联网（503）和 Chromium 成功（204）。盒子自身的普通 DNS 查询及 HTTPS 出站不经过这些热点客户端的定向规则。配置的 CarPlay 访问域名在 AP 内始终回答为 `6.6.6.6`。仅从 AP 接口进入的 `6.6.6.6:80/443` 会 DNAT 到盒子的 AP 地址与 HTTP/HTTPS 监听端口；`6.6.6.6` 不会加到网卡，也不会开放到其他接口。其它目标地址由 AP 默认网关经蓝牙 PAN 的 NAT 转发到公网。
 
 基本验证：
 

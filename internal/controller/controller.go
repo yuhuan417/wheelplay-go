@@ -374,10 +374,7 @@ func (c *Controller) runWireless(generation uint64) {
 		},
 		OnStartSessionSent: func() { c.armFirstTCPWatchdog(generation) },
 		OnReady:            func() {},
-		OnIncoming: func(frame *iap2.CsmFrame) {
-			c.logger(fmt.Sprintf("iap2 frame %#x forwarded (%d bytes)", frame.MessageID, len(frame.Body)))
-		},
-		OnProgress: func(message string) { c.logger("iap2 bluetooth: " + message) },
+		OnProgress:         func(message string) { c.logger("iap2 bluetooth: " + message) },
 	})
 	if c.stale(generation) {
 		return
@@ -641,9 +638,6 @@ func (c *Controller) openTunnelControl(bridge *airplay.TunnelBridge) bool {
 				c.mu.Unlock()
 				c.logger("wireless tunneled iAP2 ready")
 				c.completeHandoff(generation)
-			},
-			OnIncoming: func(frame *iap2.CsmFrame) {
-				c.logger(fmt.Sprintf("tunnel iap2 frame %#x (%d bytes)", frame.MessageID, len(frame.Body)))
 			},
 			OnProgress: func(message string) { c.logger("iap2 tunnel: " + message) },
 		})

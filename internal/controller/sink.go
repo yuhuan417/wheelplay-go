@@ -3,7 +3,7 @@
 package controller
 
 import (
-	"fmt"
+	"log"
 	"sync"
 
 	"wheelplay-go/internal/airplay"
@@ -42,10 +42,9 @@ func (s *Sink) OnVideoConfig(streamType int, codecData []byte) {
 		}
 	}
 	if src.Configure(byte(streamType), codec, codecData) {
-		fmt.Printf("airplay video config accepted type=%d codec=%s bytes=%d\n", streamType, videoCodecLabel(codec), len(codecData))
 		s.session.SetVideoActive(true)
 	} else {
-		fmt.Printf("airplay video config rejected type=%d codec=%s bytes=%d\n", streamType, videoCodecLabel(codec), len(codecData))
+		log.Printf("video config rejected type=%d codec=%s bytes=%d", streamType, videoCodecLabel(codec), len(codecData))
 	}
 }
 
