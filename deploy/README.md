@@ -1,16 +1,15 @@
 # 部署说明（Linux 专用机）
 
-这台机器只跑 WheelPlay，因此系统服务（AP、DHCP/DNS、蓝牙、NAT）和本程序的
+这台机器只跑 WheelPlay，因此系统服务（AP、DHCP/DNS、蓝牙、防火墙）和本程序的
 职责必须分清。结论先行：
 
 USB OTG 管理口、root SSH、现有 AP 和蓝牙 PAN 的主机网络配置见
 [`linux-baseline.md`](linux-baseline.md)。
 
-- **系统负责**：`uap0` + hostapd、dnsmasq、蓝牙配对/PAN/轮询、RFCOMM 设备、
-  AP 客户端的上网 NAT、端口与 mDNS 冲突。
-- **本程序负责**：Web/HTTPS、AirPlay/mDNS、iAP2 会话、Tesla 联网检测和访问
-  （无蓝牙公网时探测 DNS 回答 `6.6.6.6`，AP 入站 TCP/80、443 转发到本机 listener）、
-  探测域名的 HTTP 应答与 DNS 策略、
+- **系统负责**：`wlan0` + hostapd、dnsmasq、蓝牙配对/PAN/轮询、RFCOMM 设备、
+  AP 客户端经蓝牙 PAN 的 IPv4 NAT。
+- **本程序负责**：Web/HTTPS、AirPlay/mDNS、iAP2 会话与 AP 入站 TCP/80、443
+  到本机 listener 的转发，
   DNSPod/ACME 续签。
 
 ## 1. 系统侧需要准备什么
@@ -31,11 +30,12 @@ hostapd -B /etc/hostapd/hostapd.conf
 
 ### dnsmasq
 
-保留现有 AP 的 DHCP/DNS 配置，并安装 [`dnsmasq-probes.conf`](dnsmasq-probes.conf)
-为 `/etc/dnsmasq.d/wheelplay-probes.conf`。Tesla、Apple 和 Chromium 联网检测域名
-转发给程序的 `127.0.0.1#15353` 并由本机应答。配置的 Tesla HTTPS 访问域名由
-dnsmasq 本地回答为 `6.6.6.6`，使用 `address=/域名/6.6.6.6`。普通 DNS 仍走
-dnsmasq 上游，因此盒子自身 DNS API 和 HTTPS 出站不受探测应答规则影响。
+保留现有 AP 的 DHCP/DNS 配置。仅为 CarPlay 页面域名添加 `address=/域名/6.6.6.6`，
+让车机在 AP 内访问本机页面；Tesla ConnMan、Chromium 和 Apple 检测均不伪造，
+其 DNS 和网络请求按正常上游经蓝牙 NAT 出网。
+升级旧配置时，删除 `/etc/dnsmasq.conf` 和 `/etc/dnsmasq.d/` 中已有的
+`server=/captive.apple.com/...` 或 `address=/captive.apple.com/...` 规则，再重启
+dnsmasq；只替换二进制不会移除系统遗留的 Apple DNS 定向规则。
 
 ```bash
 dnsmasq --test && systemctl restart dnsmasq
@@ -66,19 +66,21 @@ sdptool browse AA:BB:CC:DD:EE:FF | grep -B2 -A6 -i 'deca\|iap\|wireless'
 若需兼容特定环境的预绑定 tty，也可把 `--bt-address` 设为 `/dev/rfcommN`；此
 模式由系统提供设备节点。
 
-### NAT（必须）
+### AP 客户端 NAT
 
-车机在“有 tether”时会拿到真实 IP 并直接访问外网，所以 AP 客户端必须能经
-本机转发：
+AP 客户端通过现有蓝牙 PAN 上公网。沿用系统的 `bt-tether.sh`，在 `bnep0`
+取得 DHCP 地址后启用 IPv4 转发，并设置 AP 子网到 `bnep0` 的 MASQUERADE：
 
 ```bash
-sysctl -w net.ipv4.ip_forward=1
-iptables -t nat -A POSTROUTING -s 192.168.50.0/24 -o bnep0 -j MASQUERADE
-iptables -A FORWARD -i uap0 -o bnep0 -j ACCEPT
-iptables -A FORWARD -i bnep0 -o uap0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+install -m 755 apply-v200ai-network-policy.sh /usr/local/sbin/apply-v200ai-network-policy
+# 修改现有 wifi-mode.sh 与 bt-tether.sh；执行前会分别生成带时间戳的备份，
+# 移除 AP 隔离 hook 并恢复蓝牙 NAT
+/usr/local/sbin/apply-v200ai-network-policy
 ```
 
-（持久化按发行版自行处理；程序不会添加这些规则。）
+迁移会从 `wifi-mode.sh ap` 移除旧隔离规则调用，并在 `bt-tether.sh` 恢复
+IPv4 forwarding 和 `192.168.50.0/24 → bnep0` MASQUERADE。PAN 重连会重新安装
+NAT 规则，不需要新增 systemd 服务。
 
 ## 2. 程序侧
 
@@ -90,14 +92,9 @@ cp config.example.json /var/lib/wheelplay/config.json
 $EDITOR /var/lib/wheelplay/config.json
 ```
 
-探测域名由本机始终应答：Tesla 检测返回在线页面，Apple 的
-`captive.apple.com/hotspot-detect.html` 返回 HTTP 503，Chromium 的
-`connectivitycheck.gstatic.com` 返回空 HTTP 204。普通 DNS 继续由 dnsmasq 查询
-其上游；盒子自身 DNS API、ACME 和其他 HTTPS 出站保持原有路由。
-`ownDomain` 访问域名在 AP 内固定解析到 `6.6.6.6`；仅 AP 入站的 TCP/80、443
-分别转到本机 HTTP/HTTPS listener。dnsmasq 的探测域名转发规则和访问域名本地
-应答规则必须保留。
-`6.6.6.6` 是 AP 入站规则匹配的访问别名，不会加到网卡。
+只有 `ownDomain` 页面域名在 AP 内固定解析到 `6.6.6.6`；仅 AP 入站的 TCP/80、443
+转到本机 HTTP/HTTPS listener。所有设备检测域名使用真实 DNS 和公网请求，AP
+其它流量经蓝牙 PAN NAT 出网。
 
 关键项：
 
@@ -133,8 +130,7 @@ systemctl enable --now wheelplay-go
 
 - AP 由系统管理时**不要**传 `--manage-hotspot`。
 - 不要传 `--power-watch`：它会在待机时 `pkill hostapd` + `rfkill`，与 systemd 冲突。
-- 只有把额外的非探测 DNS 名也定向到本机探测 DNS 时，才需要配置
-  `--probe-upstream`；正常热点 DNS 仍由 dnsmasq 处理。
+- AP 的普通 DNS 请求由 dnsmasq 上游转发，无需应用侧 DNS responder。
 
 ## 3. 验证
 
@@ -142,24 +138,24 @@ systemctl enable --now wheelplay-go
 # Tesla 兼容规则（程序安装，退出时自动撤销）
 iptables -t nat -S | grep wheelplay
 
-# 探测 HTTP（在车机或同网机器上）
-curl -sS -H 'Host: connman.vn.cloud.tesla.cn' http://6.6.6.6/online/status.html
-# 期望 200 + X-ConnMan-Status: online + 46 字节
+# 自有 CarPlay 域名走本机，其它域名走正常 DNS
+dig @192.168.50.1 tesla.fengjintong.com +short
+dig @192.168.50.1 example.com +short
 
-# 探测 DNS：Tesla、Apple 和 Chromium 探测名都返回 AP 本地别名
-dig @192.168.50.1 www.qq.com +short
-dig @192.168.50.1 connman.vn.cloud.tesla.cn +short
+# AP 客户端 NAT（盒子本机）
+iptables -t nat -S POSTROUTING
+
+# HTTPS 公网访问：盒子本机与 AP 客户端均应经蓝牙 PAN 成功
+curl --connect-timeout 5 --max-time 10 -I https://acme-v02.api.letsencrypt.org/directory
 
 # 程序日志
-journalctl -u wheelplay-go -f | grep -E 'Wi-Fi 联网检测|iap2|DNSPod|uplink'
+journalctl -u wheelplay-go -f | grep -E 'iap2|DNSPod|uplink'
 ```
 
 ## 4. 常见问题
 
-- **探测域名 SERVFAIL**：确认 `127.0.0.1:15353` 在监听、dnsmasq 的探测域名
-  `server=` 已生效，并检查 dnsmasq 日志和回环防火墙规则。
-- **Tesla 仍显示 Wi-Fi 无网络**：确认本地探测 DNS 地址为 `6.6.6.6`，HTTP
-  `/online/status.html` 返回 200 和 `X-ConnMan-Status: online`。
+- **CarPlay 页面无法打开**：检查页面 hostname 是否解析到 `6.6.6.6`，并检查
+  应用维护的 AP 入站 TCP/80、443 转发规则。
 - **iPhone 不加入热点**：核对 hostapd 的 SSID/密码、`vendor_elements`、BSSID；
   程序日志会打印 0x4300 的 wireless 可用性与 0x5702 请求次数。
 - **Tesla 路由未就绪**：确认 AP 接口名（程序支持 `uap*`/`ap*`/`wlan*`/`wlp*`）、

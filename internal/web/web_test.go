@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"wheelplay-go/internal/airplay"
-	"wheelplay-go/internal/probe"
 )
 
 func TestTLSStatusAndRenewalRoutes(t *testing.T) {
@@ -345,16 +344,6 @@ func TestAvcParameterSets(t *testing.T) {
 	}
 	if len(pps) != 1 || !bytes.Equal(pps[0], []byte{0x68, 0xCE}) {
 		t.Fatalf("pps: %x", pps)
-	}
-}
-
-func TestConnmanStatusBody(t *testing.T) {
-	if len(probe.ConnmanStatusBody) != 46 {
-		t.Fatalf("status body must be 46 bytes, is %d", len(probe.ConnmanStatusBody))
-	}
-	want := "<html>\n<head>\n</head>\n<body>\n</body>\n</html>\n\n"
-	if string(probe.ConnmanStatusBody) != want {
-		t.Fatalf("body: %q", probe.ConnmanStatusBody)
 	}
 }
 

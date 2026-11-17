@@ -126,33 +126,3 @@ func TestDownstreamScoreRecognisesLinuxAPNames(t *testing.T) {
 		}
 	}
 }
-
-func TestProbeDNSUsesDnsmasq(t *testing.T) {
-	plan := testPlan()
-	script, err := plan.Script()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(script, "wheelplay-probe-dns") {
-		t.Fatal("dnsmasq-forwarding mode must not redirect all UDP/53")
-	}
-	if !strings.Contains(script, "-I INPUT -i lo -p udp --dport 15353 -j ACCEPT") {
-		t.Fatal("probe DNS must be reachable from dnsmasq")
-	}
-	if !strings.Contains(script, "wheelplay-tesla-port-80") {
-		t.Fatal("the HTTP check still needs the port-80 mapping")
-	}
-}
-
-func TestNormalizeUpstreamsDropsLoopback(t *testing.T) {
-	got := NormalizeUpstreams([]string{"127.0.0.1:53", "223.5.5.5", "223.5.5.5:53", "[::1]:53", "8.8.8.8:53"})
-	want := []string{"223.5.5.5:53", "8.8.8.8:53"}
-	if len(got) != len(want) {
-		t.Fatalf("upstreams: %v", got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("upstreams: %v, want %v", got, want)
-		}
-	}
-}

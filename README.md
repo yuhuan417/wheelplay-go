@@ -18,7 +18,7 @@ Android APK 的 Go 移植版，位于独立目录 `~/wheelplay-go`，协议实�
 | 车机浏览器串流（协议 v1） | `internal/web` + `internal/web/assets` | `/stream` WebSocket：WVC1 视频、ping/status、触摸双槽位、同源 403、busy 单控制器、WebCodecs（仅 HTTPS）、1500 ms 触摸超时、6 s 看门狗 |
 | 音频路由 | `internal/airplay/infoplist.go` | 不声明 CarPlay 音频输出能力；iPhone 音频留在 iPhone 自身或其蓝牙设备，不解码或转发到浏览器 |
 | Tesla 兼容（Root 热点路由） | `internal/rootnet` | `/32` 加到 lo、priority 9000 规则、iptables DNAT 80/443→监听端口、事务 shell（EXIT trap 逆序回滚、`WHEELPLAY_*` 标记）、端口占用预检 |
-| Wi-Fi 联网检测应答 | `internal/probe` + `internal/rootnet` + `internal/web` | Tesla 检测名始终本地解析并快速返回在线；`captive.apple.com/hotspot-detect.html` 返回 503；`connectivitycheck.gstatic.com` 统一返回空 204；普通 DNS 仍由 dnsmasq 转发 |
+| 网络路由 | `internal/rootnet` | 仅 AP 内把配置的 CarPlay 页面域名映射到本机；其它连接通过蓝牙 PAN NAT 正常出网 |
 | 省电待机/通电唤醒 | `internal/radio` | 待机关闭 Wi-Fi/热点/蓝牙，关射频前记录唤醒代次（中途唤醒则中止并恢复射频）；`--power-watch`（opt-in，AP 由 systemd 管理时不要开）断电 20 s 后才待机；唤醒两段式：先 Wi-Fi+蓝牙 → 等 STA 关联（≤10 s）→ 再启动热点 |
 | DNSPod + Let's Encrypt | `internal/domain` | 腾讯云 TC3-HMAC-SHA256 签名 + Describe/Create/Modify/DeleteRecord、`_acme-challenge` TXT（lego DNS-01 自定义 provider）、6 h 检查周期、30 天续签阈值、瞬时失败 60 s→120 s→300 s→600 s / 硬失败 60 s→300 s→900 s→1800 s 退避、访问地址变化重置退避 |
 | 本地 HTTPS CA | `internal/web/tls.go` | RSA-2048 CA（10 年）+ 短期叶子证书（7 天），SAN 含局域网地址/共享 IP/域名，SHA-256 指纹 + `/certificate.crt` 下载 |
@@ -39,15 +39,14 @@ Android APK 的 Go 移植版，位于独立目录 `~/wheelplay-go`，协议实�
             │        │   · compat：AP 入站 6.6.6.6:80/443 转发到本机       │
             │蓝牙     │  蓝牙：一鱼两吃（同一 hci）                          │
             └───────▶│   · iAP2 RFCOMM（CarPlay 控制链路）                 │
-                     │   · BNEP/PAN（iPhone 热点出网 → 证书续签）           │
+                     │   · BNEP/PAN（iPhone 热点出网 → AP 客户端 + 续签）  │
                      └────────────────────────────────────────────────────┘
 ```
 
 - **Wi-Fi 永远是 AP**：iPhone 与 Tesla 都是客户端。0x5703/0x4301 把
-  hostapd.conf 里的 SSID/密码/信道下发给 iPhone。车机经 AP 网关
-  `192.168.50.1` 访问探测地址：蓝牙公网在线时探测域名解析到公网，离线时
-  解析到 `6.6.6.6` 并由本机应答。carplay 访问域名固定在 AP 内解析到
-  `6.6.6.6`；该地址的 TCP/80、443 只在 AP 入站时分别转到本机 listener。
+  hostapd.conf 里的 SSID/密码/信道下发给 iPhone。只有 CarPlay 页面域名在 AP 内
+  解析到 `6.6.6.6`，其 TCP/80、443 只在 AP 入站时转到本机 listener。其它 DNS
+  和公网连接都按正常路径经蓝牙 PAN NAT 转发。
 - **蓝牙同时承载两条链路**：iAP2 RFCOMM 是 CarPlay 的控制通道（本来就要连）；
   BNEP（Bluetooth PAN/NAP）在需要续签时连 iPhone 热点拿默认路由。两者在同一
   hci 上共存，续签流量只有 ~100 KB，对射频共存无压力，**Wi-Fi 射频完全不动**。
@@ -93,28 +92,21 @@ sudo ./wheelplay-go \
 - `--power-watch` 监听外接电源（`/sys/class/power_supply` 的 Mains/USB），断电
   **20 秒**后才进入省电待机；它会 `pkill hostapd` + `rfkill`，所以 AP 由
   systemd 管理时不要开。
-- `--probe-upstream` 仅在额外将非探测 DNS 名定向到本机探测 DNS 时使用；
-  本项目配置的探测域名始终由本机应答。
 
 - 车机浏览器打开 `http://<设备IP>:8080/`（设置与状态），视频必须走
   `https://<设备IP>:8443/`（WebCodecs 要求安全上下文），在
   `/certificate.crt` 下载根证书并让车机信任。
 - 固定使用 Tesla 模式：启动后自动安装 AP 入站规则，将 `6.6.6.6` 的
   80/443 转到 HTTP/HTTPS 监听端口，无需 Tesla 开关或地址配置。
-- 联网检测始终启用：Tesla 探测名、`captive.apple.com` 与
-  `connectivitycheck.gstatic.com` 由本机 DNS/HTTP 定向应答；普通 DNS 仍由
-  dnsmasq 转发，盒子自身的 DNS API 和 HTTPS 出站不受影响。HTTP
-  `/online/status.html` 保留 IP 直连兜底。dnsmasq 必须把这些名字转给
-  `127.0.0.1#15353`（见 `deploy/dnsmasq.conf`），
-  程序只在回环地址监听探测 DNS。
+- 网络策略仅覆盖 CarPlay 页面域名：AP 内 dnsmasq 把该域名回答为 `6.6.6.6`，
+  对应 TCP/80、443 转发到本机 listener。ConnMan、Chromium、Apple 检测不作伪造，
+  其它 AP 流量经蓝牙 PAN NAT 正常访问公网。
 - 旧配置中的 `tesla*` 字段和 `tesla_http.json` 不再读取；配置下次保存时会去掉
   `tesla*` 字段。
-- 探测 DNS 对未列入探测域名的请求使用系统上游；`--probe-upstream` 可为此
-  特殊场景指定上游。正常的热点客户端 DNS 查询直接由 dnsmasq 处理。
 - DNSPod：`config.json` 的 `ownDomain` 填 `zone`（主域名，如 `example.com`）、
   `record`（主机记录，`car` 或空/`@`）、`secretId`、`secretKey`（腾讯云 API
   密钥，只需 DNSPod 读写解析权限）；域名在 AP 内固定解析到 `6.6.6.6`，
-  dnsmasq 需用 `address=/域名/6.6.6.6` 本地应答，不能转发到探测 DNS。填好密钥并设 `enabled: true`
+  dnsmasq 需用 `address=/域名/6.6.6.6` 本地应答。填好密钥并设 `enabled: true`
   后由调度器自动更新 A 记录并续签证书。AP 外的客户端不能通过这个 A 记录访问盒子。
   旧配置里的 `subdomain`/`token`（DuckDNS）不再读取，需要重新填这四项。
 
@@ -145,22 +137,20 @@ nmcli 名字含 "hotspot" 的连接。STA 关联检测依次用 `iw`/`wpa_cli`/`
 
 ## 与系统服务的职责划分
 
-完整的安装步骤、NAT/蓝牙/RFCOMM 前置条件和验证命令见
+完整的安装步骤、防火墙/蓝牙/RFCOMM 前置条件和验证命令见
 [`deploy/README.md`](deploy/README.md)。
 
 | 资源 | 由 Linux 环境负责 | 由 wheelplay-go 负责 |
 |---|---|---|
 | AP 接口 / hostapd / SSID 密码 | 创建 `uap0`、启动与保持 hostapd、写入 `vendor_elements` | 只读 `hostapd.conf` 拿 0x5703/0x4301 凭据 |
 | DHCP / 普通 DNS | dnsmasq | 不碰 |
-| 探测域名 DNS | dnsmasq 仅将探测名转给 `127.0.0.1#15353` | 探测名始终本地回答；普通 DNS 仍转发上游 |
-| 探测域名 HTTP | — | 按 Host 返回 ConnMan/online/204 应答 |
-| Tesla 联网检测与访问地址 | 不要重复加规则 | 探测域名始终本地回答 `6.6.6.6`；仅 AP 入站访问 `6.6.6.6` 转发到本机 |
-| Tesla HTTPS 访问域名 | AP dnsmasq 用 `address=/域名/6.6.6.6` 本地应答 | 直接回答 `6.6.6.6`；DNSPod A 记录同样更新为 `6.6.6.6` |
-| AP 客户端上外网 | `ip_forward` + MASQUERADE | 不做 |
+| CarPlay 页面域名 | dnsmasq 用 `address=/域名/6.6.6.6` 本地应答 | 仅 AP 入站访问 `6.6.6.6` 转发到本机 |
+| 其它 DNS 与公网 | dnsmasq 上游 + `bnep0` NAT | 不伪造联网检测 |
+| AP 客户端公网 | `bt-tether.sh` 在 `bnep0` 启用 MASQUERADE | 使用现有蓝牙 PAN 上行 |
 | 蓝牙配对 / PAN tether / 轮询 | 环境已有（本项目另有 `btTether`，默认关） | 有外网时跑 DNSPod/ACME |
 | RFCOMM iAP2 | BlueZ 配对与 iAP2 通道号 | 通过有超时的 RFCOMM socket 主动连接 |
 | 电源/待机 | systemd（建议不开 `--power-watch`） | 可选，但待机会 `pkill hostapd`，与 systemd 管理冲突 |
-| 端口 8080/8443/7000/5353/15353 | 保证空闲、避免 avahi 抢 mDNS | 监听 |
+| 端口 8080/8443/7000/5353 | 保证空闲、避免 avahi 抢 mDNS | 监听 |
 
 ## 库依赖
 
@@ -168,7 +158,7 @@ nmcli 名字含 "hotspot" 的连接。STA 关联检测依次用 `iw`/`wpa_cli`/`
   Go 生态无现成库；`bplist` 保留了 Kotlin 编码器的逐字节怪癖（负数 Long→double、
   插入序、uint64 引用宽度自适应）。
 - 成熟库：`golang.org/x/crypto`（ChaCha20-Poly1305/X25519）、`gorilla/websocket`、
-  `github.com/miekg/dns`（mDNS + 探测 DNS 应答）、`github.com/go-acme/lego/v4`
+  `github.com/miekg/dns`（mDNS）、`github.com/go-acme/lego/v4`
   （ACME DNS-01；DNS provider 由本工程实现）、标准库 `crypto/*`。
 - DNSPod 的 TC3-HMAC-SHA256 签名与四个记录 API 为手写实现（离线构建，无 SDK），
   签名有独立实现的测试向量。
@@ -186,11 +176,6 @@ go vet ./...
 
 - DNSPod 签发：腾讯云账号下 TC3 签名被接受，A 记录被修改，`_acme-challenge`
   TXT 创建，Let's Encrypt 校验通过，证书成功装到 HTTPS 监听。
-- 联网检测：`curl http://connman.vn.cloud.tesla.cn/online/status.html` 返回
-  200 + `X-ConnMan-Status: online` + 46 字节页面，同时验证了探测 DNS 劫持、
-  低位端口映射和状态页三段链路。
-- 中国市场车机还会探测 baidu/qq/tesla；这些检测与 ConnMan 一样由本机应答。
-  Apple 检测返回 503，Chromium 检测统一返回空 204。
 
 ## 目录
 
@@ -200,10 +185,9 @@ internal/airplay/     RTSP/配对/流/隧道/HID/Bonjour/媒体引擎
 internal/iap2/        链路层/CSM/消息目录/识别/无线控制/MFi
 internal/web/         HTTP(S)/WebSocket/触摸租约/音频桥/TLS/静态资源
 internal/controller/  状态机/媒体 Sink/触摸队列
-internal/rootnet/     路由事务/端口映射/probe DNS/上行探测
+internal/rootnet/     AP 入站 hostname 地址映射与端口路由事务
 internal/radio/       STA 关联/热点发现/待机唤醒/电源监听
 internal/domain/      DNSPod/ACME/证书管理器
-internal/probe/       车机联网检测的域名与应答（DNS/HTTP 共用）
 internal/config/      设置持久化与校验
 internal/bplist, internal/tlv8   协议编解码
 ```

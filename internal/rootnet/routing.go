@@ -1,8 +1,5 @@
-// Package rootnet implements the Tesla compatibility layer: root-shell
-// routing transactions (iptables DNAT of ports 80/443 onto the web listeners),
-// the ConnMan Wi-Fi probe responder and DNS answers for the probe
-// domains. It is a Go port of WheelPlay's web/RootHttpRouting.kt,
-// RootWebPorts.kt, TeslaHttpCompatibility.kt and TeslaWifiProbe.kt.
+// Package rootnet implements AP-scoped routing transactions that direct the
+// configured CarPlay hostname alias to the local web listeners.
 package rootnet
 
 import (
@@ -10,8 +7,6 @@ import (
 	"strings"
 )
 
-// Tesla networking is always active. dnsmasq forwards the probe names to
-// dnsProbePort; ordinary DNS remains with dnsmasq.
 const (
 	SharedAddress    = "6.6.6.6"
 	AccessAddress    = SharedAddress
@@ -117,14 +112,6 @@ func (p *Plan) steps() ([][2]string, error) {
 					fmt.Sprintf("%s -t nat -D PREROUTING -i %s -d %s/32 -p tcp --dport %d -m comment --comment wheelplay-tesla-port-%d -j DNAT --to-destination %s:%d", ipt, d.Name, SharedAddress, m.public, m.public, d.Address, m.listener)})
 		}
 	}
-	// dnsmasq forwards the probe names over loopback. Keep replies reachable
-	// even when the host's INPUT or OUTPUT policy is DROP.
-	steps = append(steps,
-		[2]string{fmt.Sprintf("%s -I INPUT -i lo -p udp --dport %d -j ACCEPT", ipt, dnsProbePort),
-			fmt.Sprintf("%s -D INPUT -i lo -p udp --dport %d -j ACCEPT", ipt, dnsProbePort)},
-		[2]string{fmt.Sprintf("%s -I OUTPUT -o lo -p udp --sport %d -j ACCEPT", ipt, dnsProbePort),
-			fmt.Sprintf("%s -D OUTPUT -o lo -p udp --sport %d -j ACCEPT", ipt, dnsProbePort)})
-
 	return steps, nil
 }
 

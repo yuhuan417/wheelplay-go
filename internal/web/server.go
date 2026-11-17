@@ -8,13 +8,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"wheelplay-go/internal/airplay"
-	"wheelplay-go/internal/probe"
 )
 
 // Server is one LAN listener (HTTP or HTTPS) hosting the static assets and
@@ -29,8 +27,6 @@ type Server struct {
 	tlsRenew   func() (string, bool)
 	videoLogMu sync.RWMutex
 	videoLog   func(string)
-
-	probeHits *int64
 
 	mu     sync.Mutex
 	viewer *browserClient
@@ -64,10 +60,6 @@ func NewServer(session *Session, secure bool) *Server {
 
 // Handler exposes the HTTP handler (tests, custom embedding).
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
-
-// SetProbeCounter wires the shared connectivity-check counter (the status page
-// reports DNS + HTTP checks together).
-func (s *Server) SetProbeCounter(counter *int64) { s.probeHits = counter }
 
 // SetVideoNegotiationLogger records browser codec negotiation diagnostics.
 func (s *Server) SetVideoNegotiationLogger(logger func(string)) {
@@ -174,35 +166,8 @@ func (s *Server) registerRoutes() {
 // ServeHTTP implements http.Handler with the WebSocket route wired in.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.serve(w, r) }
 
-// serve answers connectivity checks before anything else: they are plain HTTP
-// and the rooted routing resolves those names here, so a normal page would read
-// as a captive portal (TeslaWifiProbe.answer).
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
-	if s.answerProbe(w, r) {
-		return
-	}
 	s.mux.ServeHTTP(w, r)
-}
-
-// answerProbe writes the local answer for a check request and reports whether
-// the request was one.
-func (s *Server) answerProbe(w http.ResponseWriter, r *http.Request) bool {
-	answer, ok := probe.HTTPAnswer(r.Host, r.URL.Path)
-	if !ok {
-		return false
-	}
-	if s.probeHits != nil {
-		atomic.AddInt64(s.probeHits, 1)
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "text/html")
-	if answer.Connman {
-		w.Header().Set(probe.StatusHeader, probe.StatusHeaderValue)
-		w.Header().Set(probe.CacheHeader, probe.CacheHeaderValue)
-	}
-	w.WriteHeader(answer.Status)
-	_, _ = w.Write(answer.Body)
-	return true
 }
 
 // upgrader validates the Origin against the Host header (same-origin rule).

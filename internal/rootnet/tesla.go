@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -17,14 +16,11 @@ type Status struct {
 	Address          string   `json:"address,omitempty"`
 	HTTPMappingPort  int      `json:"httpMappingPort,omitempty"`
 	HTTPSMappingPort int      `json:"httpsMappingPort,omitempty"`
-	Probe            bool     `json:"probe"`
 	Downstreams      []string `json:"downstreams,omitempty"`
-	ProbeRequests    int64    `json:"probeRequests"`
 	Error            string   `json:"error,omitempty"`
 }
 
-// Compatibility owns the routing reconcile loop, the probe DNS responder and
-// the routing transaction lifecycle.
+// Compatibility owns the routing reconcile loop and routing transaction lifecycle.
 type Compatibility struct {
 	runner RootRunner
 
@@ -33,17 +29,13 @@ type Compatibility struct {
 	status                Status
 	session               *RootSession
 	plan                  *Plan
-	probeSrv              *ProbeServer
 	stopped               bool
 	startupCleanupFailure bool
 
-	httpPort         int
-	httpsPort        int
-	httpsReady       bool
-	probeRequests    *int64
-	upstreamOverride []string
-	accessDomain     string
-	wakeCh           chan struct{}
+	httpPort   int
+	httpsPort  int
+	httpsReady bool
+	wakeCh     chan struct{}
 }
 
 // NewCompatibility builds the manager.
@@ -65,29 +57,6 @@ func (c *Compatibility) SetWebListeners(httpPort, httpsPort int, httpsReady bool
 	c.wake()
 }
 
-// SetProbeCounter wires the shared probe request counter.
-func (c *Compatibility) SetProbeCounter(counter *int64) {
-	c.mu.Lock()
-	c.probeRequests = counter
-	c.mu.Unlock()
-}
-
-// SetProbeUpstream overrides the resolvers used for forwarded probe queries
-// (--probe-upstream); empty means discover from the system.
-func (c *Compatibility) SetProbeUpstream(servers []string) {
-	c.mu.Lock()
-	c.upstreamOverride = append([]string{}, servers...)
-	c.mu.Unlock()
-}
-
-// SetAccessDomain configures the Tesla hostname answered locally with the
-// AP-local public-address alias.
-func (c *Compatibility) SetAccessDomain(host string) {
-	c.mu.Lock()
-	c.accessDomain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	c.mu.Unlock()
-}
-
 func (c *Compatibility) wake() {
 	select {
 	case c.wakeCh <- struct{}{}:
@@ -99,11 +68,7 @@ func (c *Compatibility) wake() {
 func (c *Compatibility) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := c.status
-	if c.probeRequests != nil {
-		out.ProbeRequests = atomic.LoadInt64(c.probeRequests)
-	}
-	return out
+	return c.status
 }
 
 // Run drives the reconcile loop every 2 s until Stop (TeslaHttpCompatibility).
@@ -132,15 +97,10 @@ func (c *Compatibility) Stop() {
 	c.mu.Lock()
 	c.stopped = true
 	session := c.session
-	probe := c.probeSrv
 	c.session = nil
-	c.probeSrv = nil
 	c.plan = nil
 	c.status = Status{}
 	c.mu.Unlock()
-	if probe != nil {
-		probe.Stop()
-	}
 	if session != nil {
 		_ = session.Close()
 	}
@@ -273,7 +233,7 @@ func (c *Compatibility) reconcile() {
 		c.teardownLocked()
 		c.mu.Lock()
 		if !c.startupCleanupFailure {
-			c.status = Status{Error: err.Error(), Address: SharedAddress, Probe: true}
+			c.status = Status{Error: err.Error(), Address: SharedAddress}
 		}
 		c.mu.Unlock()
 		return
@@ -284,8 +244,6 @@ func (c *Compatibility) reconcile() {
 	c.mu.Unlock()
 
 	if session != nil && current != nil && planKey(current) == planKey(plan) && session.Running() {
-		// Up to date; ensure the probe responder is bound.
-		c.reconcileProbe()
 		return
 	}
 	if session != nil {
@@ -322,40 +280,12 @@ func (c *Compatibility) reconcile() {
 		Address:          SharedAddress,
 		HTTPMappingPort:  HTTPMappingPort,
 		HTTPSMappingPort: 0,
-		Probe:            true,
 		Downstreams:      names,
 	}
 	if plan.HTTPSPort != 0 {
 		c.status.HTTPSMappingPort = HTTPSMappingPort
 	}
 	c.mu.Unlock()
-	c.reconcileProbe()
-}
-
-// reconcileProbe keeps the mandatory DNS responder available for dnsmasq.
-// The lifecycle mutex serializes this with route installation and Stop.
-func (c *Compatibility) reconcileProbe() {
-	c.mu.Lock()
-	probe := c.probeSrv
-	counter := c.probeRequests
-	accessDomain := c.accessDomain
-	override := append([]string{}, c.upstreamOverride...)
-	c.mu.Unlock()
-
-	if probe == nil {
-		upstream := func() []string { return UpstreamResolvers(override) }
-		srv, err := StartProbeServer(upstream, accessDomain, dnsProbePort, counter)
-		if err != nil {
-			c.mu.Lock()
-			c.status.Ready = false
-			c.status.Error = "联网检测应答启动失败：" + err.Error()
-			c.mu.Unlock()
-			return
-		}
-		c.mu.Lock()
-		c.probeSrv = srv
-		c.mu.Unlock()
-	}
 	c.mu.Lock()
 	c.status.Ready = true
 	c.status.Error = ""
@@ -366,15 +296,10 @@ func (c *Compatibility) reconcileProbe() {
 func (c *Compatibility) teardownLocked() {
 	c.mu.Lock()
 	session := c.session
-	probe := c.probeSrv
 	c.session = nil
 	c.plan = nil
-	c.probeSrv = nil
 	c.status = Status{}
 	c.mu.Unlock()
-	if probe != nil {
-		probe.Stop()
-	}
 	if session != nil {
 		if err := session.Close(); err != nil {
 			c.mu.Lock()

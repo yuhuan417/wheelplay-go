@@ -49,7 +49,6 @@ func main() {
 		deviceName    = flag.String("name", "WheelPlay", "AirPlay device name")
 		powerWatch    = flag.Bool("power-watch", false, "enter power-save standby 20 s after external power is lost")
 		manageHotspot = flag.Bool("manage-hotspot", false, "start hostapd ourselves (leave false when systemd owns the AP)")
-		probeUpstream = flag.String("probe-upstream", "", "comma-separated DNS servers for forwarded probe queries (default: auto)")
 	)
 	_ = flag.Bool("listen-all", true, "bind the AirPlay listener on all interfaces")
 	_ = flag.Bool("acme-staging", false, "use the Let's Encrypt staging directory")
@@ -274,7 +273,7 @@ func main() {
 			}
 			servingCertificate.Store(&initialCert)
 			httpsLn, err := tls.Listen("tcp", fmt.Sprintf(":%d", cfg.HTTPSPort), &tls.Config{
-				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 					cert := servingCertificate.Load()
 					if cert == nil {
 						return nil, fmt.Errorf("HTTPS certificate is not ready")
@@ -304,17 +303,8 @@ func main() {
 	}
 
 	// ---- Tesla compatibility routing -----------------------------------
-	var probeRequests int64
 	compat := rootnet.NewCompatibility(rootnet.NewShellRunner())
-	compat.SetAccessDomain(domainCfg.Domain())
-	compat.SetProbeCounter(&probeRequests)
-	if *probeUpstream != "" {
-		compat.SetProbeUpstream(strings.Split(*probeUpstream, ","))
-	}
 	compat.SetWebListeners(cfg.HTTPPort, cfg.HTTPSPort, tlsListening)
-	for _, s := range servers {
-		s.SetProbeCounter(&probeRequests)
-	}
 	go compat.Run()
 
 	// ---- DNSPod / ACME -------------------------------------------------
