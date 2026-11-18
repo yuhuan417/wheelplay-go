@@ -157,6 +157,10 @@ journalctl -u wheelplay-go -f | grep -E 'iap2|DNSPod|uplink'
 
 ## 4. 常见问题
 
+H6 V200-AI 的 CPU 温控模块源码、匹配内核的构建与回退方法见
+[`kernel/v200ai-cpufreq/README.md`](kernel/v200ai-cpufreq/README.md)。
+它保留 CPU 供电电压，将频率限制在启动频率和 888 MHz 以下，并接入现有温控阈值。
+
 - **CarPlay 页面无法打开**：检查页面 hostname 是否解析到 `6.6.6.6`，并检查
   应用维护的 AP 入站 TCP/80、443 转发规则。
 - **iPhone 不加入热点**：核对 hostapd 的 SSID/密码、`vendor_elements`、BSSID；
