@@ -57,9 +57,10 @@ type Session struct {
 	viewportSet bool
 	adaptive    bool
 
-	offlinePolicy  int
-	offlineTimer   *time.Timer
-	offlineSession any
+	offlineActionMu   sync.Mutex // serialize expiry with a browser reconnect
+	offlinePolicy     int
+	offlineTimer      *time.Timer
+	offlineGeneration uint64
 
 	phoneConnectAt time.Time
 	stopped        bool
@@ -306,6 +307,8 @@ func (s *Session) RequestPhoneConnection() string {
 
 // AddViewer registers a viewer (for the offline monitor).
 func (s *Session) AddViewer(client any) {
+	s.offlineActionMu.Lock()
+	defer s.offlineActionMu.Unlock()
 	s.mu.Lock()
 	s.viewers[client] = true
 	s.refreshOfflineLocked()
@@ -337,25 +340,29 @@ func (s *Session) SetOfflinePolicy(millis int) {
 
 // refreshOfflineLocked re-arms the offline timer; call with the lock held.
 func (s *Session) refreshOfflineLocked() {
+	s.offlineGeneration++
 	if s.offlineTimer != nil {
 		s.offlineTimer.Stop()
 		s.offlineTimer = nil
 	}
-	if s.offlinePolicy == OfflineKeep || len(s.viewers) > 0 || !s.streaming {
+	if s.stopped || s.offlinePolicy <= OfflineKeep || len(s.viewers) > 0 || !s.streaming {
 		return
 	}
-	sessionToken := s.generation
+	token := s.offlineGeneration
 	s.offlineTimer = time.AfterFunc(time.Duration(s.offlinePolicy)*time.Millisecond, func() {
+		s.offlineActionMu.Lock()
+		defer s.offlineActionMu.Unlock()
 		s.mu.Lock()
-		if s.stopped || s.offlinePolicy == OfflineKeep || len(s.viewers) > 0 || sessionToken != s.generation {
+		if s.stopped || !s.streaming || len(s.viewers) > 0 || token != s.offlineGeneration {
 			s.mu.Unlock()
 			return
 		}
+		s.offlineTimer = nil
+		hooks := s.hooks
 		s.mu.Unlock()
-		if hooks := s.hooksSnapshot(); hooks != nil {
+		if hooks != nil {
 			hooks.BrowserOfflineTimeout()
 		}
-		s.SetStage("浏览器离线超时，iPhone 已断开")
 	})
 }
 
@@ -363,6 +370,10 @@ func (s *Session) refreshOfflineLocked() {
 // timer and status).
 func (s *Session) SetStreaming(streaming bool) {
 	s.mu.Lock()
+	if s.streaming == streaming {
+		s.mu.Unlock()
+		return
+	}
 	s.streaming = streaming
 	s.refreshOfflineLocked()
 	s.mu.Unlock()

@@ -130,11 +130,18 @@ func (e *WirelessCarPlayEndpoint) Validate() error {
 
 // ControlCallbacks receives loop notifications.
 type ControlCallbacks struct {
-	BeforeStartSession func() error
-	OnStartSessionSent func()
-	OnReady            func()
-	OnIncoming         func(frame *CsmFrame)
-	OnProgress         func(message string)
+	// StartSessionAllowed gates 0x4301 while Wi-Fi provisioning and other
+	// control messages continue. Nil preserves immediate startup.
+	StartSessionAllowed func() bool
+	// StartSessionRevision changes when a browser requests a fresh video
+	// session; unlike a boolean edge it survives a quick stop/resume.
+	StartSessionRevision   func() uint64
+	OnStartSessionDeferred func()
+	BeforeStartSession     func() error
+	OnStartSessionSent     func()
+	OnReady                func()
+	OnIncoming             func(frame *CsmFrame)
+	OnProgress             func(message string)
 }
 
 // RunWirelessControl executes the full identification → MFi → subscriptions
@@ -193,8 +200,54 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 		return AccessoryWiFiConfiguration(endpoint.AccessPointBSSID, endpoint.SSID,
 			endpoint.Passphrase, endpoint.SecurityType, endpoint.Channel)
 	}
+	startPending := false
+	waitingForStart := false
+	var sentRevision uint64
 	for {
-		if !deadline.IsZero() && time.Now().After(deadline) {
+		allowed := callbacks.StartSessionAllowed == nil || callbacks.StartSessionAllowed()
+		var revision uint64
+		if callbacks.StartSessionRevision != nil {
+			revision = callbacks.StartSessionRevision()
+			if allowed && result.CarPlayStartSessionSent > 0 && revision != sentRevision {
+				startPending = true
+			}
+		}
+		if !allowed {
+			// Waiting for a browser is not a failed CarPlay handshake.
+			waitingForStart = true
+		} else if waitingForStart {
+			waitingForStart = false
+			// A browser can resume a stopped video session without another
+			// availability notification from the still-connected phone.
+			if result.CarPlayStartSessionSent > 0 {
+				startPending = true
+			}
+			if timeout > 0 && timeout != NoTimeout {
+				deadline = time.Now().Add(timeout)
+			}
+		}
+		if startPending && allowed {
+			if callbacks.BeforeStartSession != nil {
+				if err := callbacks.BeforeStartSession(); err != nil {
+					result.Error = err
+					return result
+				}
+			}
+			body := CarPlayStartSession(endpoint.SSID, endpoint.Passphrase, endpoint.Channel, endpoint.IPAddresses, endpoint.SecurityType, endpoint.AirPlayPort, endpoint.DeviceID, endpoint.PublicKey, endpoint.SourceVersion)
+			if err := session.Send(MsgCarPlayStartSession, body); err != nil {
+				result.Error = err
+				result.Terminal = TerminalChannelClosed
+				return result
+			}
+			startPending = false
+			sentRevision = revision
+			result.CarPlayStartSessionSent++
+			progress("tx=0x4301 carplay-start-session")
+			if callbacks.OnStartSessionSent != nil {
+				callbacks.OnStartSessionSent()
+			}
+		}
+		if !waitingForStart && !deadline.IsZero() && time.Now().After(deadline) {
 			result.Terminal = TerminalTimedOut
 			return result
 		}
@@ -211,7 +264,7 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 			progress("tx=0x5703 proactive accessory-wifi-configuration")
 		}
 		recvTimeout := maxRecvTimeout
-		if !deadline.IsZero() {
+		if !waitingForStart && !deadline.IsZero() {
 			remaining := time.Until(deadline)
 			if remaining > maxRecvTimeout {
 				remaining = maxRecvTimeout
@@ -225,6 +278,9 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 		if !proactiveSent && !wifiRequested && recvTimeout > proactiveWiFiPoll {
 			recvTimeout = proactiveWiFiPoll
 		}
+		if callbacks.StartSessionAllowed != nil && recvTimeout > proactiveWiFiPoll {
+			recvTimeout = proactiveWiFiPoll
+		}
 		frame, err := session.Recv(recvTimeout)
 		if err != nil {
 			result.Error = err
@@ -232,6 +288,9 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 			return result
 		}
 		if frame == nil {
+			if callbacks.StartSessionAllowed != nil {
+				continue
+			}
 			// A poll timeout while waiting for 0x5702 is not terminal.
 			if !proactiveSent && !wifiRequested {
 				continue
@@ -278,22 +337,9 @@ func RunWirelessControl(session *Iap2Session, identification IdentificationInfo,
 			} else {
 				progress("rx=0x4300 availability parse failed: " + err.Error())
 			}
-			if callbacks.BeforeStartSession != nil {
-				if err := callbacks.BeforeStartSession(); err != nil {
-					result.Error = err
-					return result
-				}
-			}
-			body := CarPlayStartSession(endpoint.SSID, endpoint.Passphrase, endpoint.Channel, endpoint.IPAddresses, endpoint.SecurityType, endpoint.AirPlayPort, endpoint.DeviceID, endpoint.PublicKey, endpoint.SourceVersion)
-			if err := session.Send(MsgCarPlayStartSession, body); err != nil {
-				result.Error = err
-				result.Terminal = TerminalChannelClosed
-				return result
-			}
-			result.CarPlayStartSessionSent++
-			progress("tx=0x4301 carplay-start-session")
-			if callbacks.OnStartSessionSent != nil {
-				callbacks.OnStartSessionSent()
+			startPending = true
+			if !allowed && callbacks.OnStartSessionDeferred != nil {
+				callbacks.OnStartSessionDeferred()
 			}
 		case MsgDeviceTransportIdentifier:
 			// 0x4E0E: one extra 0x5703 within the post-transport budget.

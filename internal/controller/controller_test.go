@@ -278,6 +278,42 @@ func TestBeginHandoffCompletesWhenTunnelWasAlreadyReady(t *testing.T) {
 	}
 }
 
+func TestStopVideoRetainsBluetoothControlSession(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil,
+		session, NewSink(session), nil, nil)
+	control := &iap2.Iap2Session{}
+	c.mu.Lock()
+	c.started = true
+	c.displayRequested = true
+	c.displayRevision = 1
+	c.btSession = control
+	c.mu.Unlock()
+	session.SetStreaming(true)
+	session.SetVideoActive(true)
+
+	c.StopVideo()
+
+	c.mu.Lock()
+	retained := c.btSession == control && c.started && !c.displayRequested
+	c.mu.Unlock()
+	if !retained {
+		t.Fatal("stopping video must retain and keep the Bluetooth control session prepared")
+	}
+	if session.Streaming() || session.VideoActive() {
+		t.Fatal("video state remained active after stop")
+	}
+	if c.phase != PhaseWaitingDisplay {
+		t.Fatalf("controller phase = %q, want %q", c.phase, PhaseWaitingDisplay)
+	}
+}
+
 // serveFakePhone runs a minimal phone-side engine: marker, initiate SYN,
 // accept identification, skip MFi (no challenge), send 0x5702 + 0x4300.
 func serveFakePhone(t *testing.T, ln net.Listener, phone *fakePhone) {
@@ -353,6 +389,8 @@ func TestViewportChangeRestartsCarPlayToRenegotiateDisplay(t *testing.T) {
 	ctrl.mu.Lock()
 	ctrl.started = true
 	ctrl.generation = 1
+	// A listener means the current display may already have been advertised.
+	ctrl.airplayLn = airplay.NewListener(&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil)
 	ctrl.mu.Unlock()
 	go ctrl.runWireless(1)
 	waitForUplinkAttempt := func() {
@@ -380,6 +418,47 @@ func TestViewportChangeRestartsCarPlayToRenegotiateDisplay(t *testing.T) {
 		t.Fatalf("web display size = %dx%d, want 1600x900", width, height)
 	}
 	ctrl.Close()
+}
+
+func TestBrowserStartsPreparedConnectionWithoutRestart(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 2)
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, repeatBlockingUplink{entered}, nil, nil,
+		session, NewSink(session), nil, nil)
+	defer c.Close()
+	if !c.PrepareConnection() {
+		t.Fatal("preconnection failed to start")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("preconnection did not start")
+	}
+	c.mu.Lock()
+	waiting := !c.displayRequested && c.airplayLn == nil && c.firstTCPTimer == nil
+	c.mu.Unlock()
+	if !waiting {
+		t.Fatal("preconnection must not start video or arm the AirPlay watchdog")
+	}
+	c.SetPendingDisplaySize(960, 748)
+	if got := c.RequestConnection(); got != "正在通过已有蓝牙连接启动 CarPlay 画面" {
+		t.Fatalf("request message: %q", got)
+	}
+	c.mu.Lock()
+	requested, generation := c.displayRequested, c.generation
+	c.mu.Unlock()
+	if !requested || generation != 1 {
+		t.Fatalf("browser must release the prepared connection: requested=%t generation=%d", requested, generation)
+	}
+	if cfg.Main.WidthPixels != 960 || cfg.Main.HeightPixels != 748 {
+		t.Fatal("browser viewport was not adopted before starting video")
+	}
 }
 
 func TestUnchangedViewportDoesNotRestartCarPlay(t *testing.T) {

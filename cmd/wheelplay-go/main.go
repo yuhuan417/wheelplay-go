@@ -173,6 +173,7 @@ func main() {
 
 	// ---- Web session ----------------------------------------------------
 	webSession := web.NewSession(nil, displayW, displayH)
+	webSession.SetOfflinePolicy(cfg.OfflinePolicyMillis())
 	sink := controller.NewSink(webSession)
 
 	uplink := radio.NewUplink()
@@ -386,8 +387,10 @@ func main() {
 	}
 
 	// ---- Autostart ------------------------------------------------------
-	if cfg.AutoConnect || cfg.AutoStartOnBoot {
+	if cfg.AutoStartOnBoot {
 		ctrl.Start()
+	} else if cfg.AutoConnect {
+		ctrl.PrepareConnection()
 	}
 
 	logger("wheelplay-go running: http=%d https=%d airplay=%d", cfg.HTTPPort, cfg.HTTPSPort, airCfg.Port)
@@ -443,7 +446,7 @@ func (h *appHooks) ApplyViewport(width, height int) {
 
 // BrowserOfflineTimeout applies the offline policy.
 func (h *appHooks) BrowserOfflineTimeout() {
-	h.ctrl.Close()
+	h.ctrl.StopVideo()
 }
 
 // RequestKeyframe asks the active session for an IDR frame.

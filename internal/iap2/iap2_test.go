@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -384,6 +385,83 @@ func TestSessionEndToEndWirelessControl(t *testing.T) {
 		}
 	default:
 		// Still running is fine; the protocol steps were exercised.
+	}
+}
+
+func TestDeferredStartKeepsWiFiControlAliveAndUsesExistingLink(t *testing.T) {
+	acc, phone := pipePair()
+	mfiKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDER, err := makeSelfSignedCert(mfiKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := OpenSession(acc, SessionConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	fake := newFakePhone(t, phone, mfiKey)
+	var allowed atomic.Bool
+	var starts atomic.Int32
+	var revision atomic.Uint64
+	done := make(chan ControlResult, 1)
+	go func() {
+		done <- RunWirelessControl(session, IdentificationInfo{
+			Name: "WheelPlay", Model: "WheelPlay", Manufacturer: "NIO", SerialNumber: "SN001",
+			FirmwareVersion: "1.0", HardwareVersion: "1.0", BluetoothMac: "AA:BB:CC:DD:EE:FF",
+		}, &LocalMfiAuth{Private: mfiKey, CertDER: certDER}, &WirelessCarPlayEndpoint{
+			SSID: "Hotspot", Passphrase: "secret", Channel: 6, SecurityType: 2,
+			IPAddresses: []string{"192.168.50.1"}, AirPlayPort: 7000,
+			DeviceID: "device", PublicKey: "key", SourceVersion: "950.7.1",
+		}, 5*time.Second, ControlCallbacks{
+			StartSessionAllowed:  allowed.Load,
+			StartSessionRevision: revision.Load,
+			BeforeStartSession:   func() error { starts.Add(1); return nil },
+		})
+	}()
+	if fake.waitFor(MsgAccessoryWiFiConfiguration, 5*time.Second) == nil {
+		t.Fatal("Wi-Fi credentials were not sent while video was deferred")
+	}
+	// Waiting for a browser must not send 0x4301 or block incoming requests.
+	if fake.waitFor(MsgCarPlayStartSession, 1200*time.Millisecond) != nil || starts.Load() != 0 {
+		t.Fatal("video started before the browser requested it")
+	}
+	fake.send(MsgRequestAccessoryWiFiConfig, nil)
+	if fake.waitFor(MsgAccessoryWiFiConfiguration, time.Second) == nil {
+		t.Fatal("Wi-Fi requests stopped being serviced while waiting for the browser")
+	}
+	select {
+	case result := <-done:
+		t.Fatalf("waiting for a browser ended the control loop: %+v", result)
+	default:
+	}
+	// No new availability message or Bluetooth connection is needed.
+	revision.Add(1)
+	allowed.Store(true)
+	if fake.waitFor(MsgCarPlayStartSession, 2*time.Second) == nil {
+		t.Fatal("browser request did not release the deferred 0x4301")
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("startup callback count = %d", starts.Load())
+	}
+	allowed.Store(false)
+	time.Sleep(150 * time.Millisecond)
+	revision.Add(1)
+	allowed.Store(true)
+	if fake.waitFor(MsgCarPlayStartSession, 2*time.Second) == nil || starts.Load() != 2 {
+		t.Fatal("resuming video did not send a fresh 0x4301 over the existing control link")
+	}
+	session.Close()
+	select {
+	case result := <-done:
+		if result.CarPlayStartSessionSent != 2 || result.WiFiConfigurationsSent < 2 {
+			t.Fatalf("unexpected control result: %+v", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("control loop did not stop when the session closed")
 	}
 }
 

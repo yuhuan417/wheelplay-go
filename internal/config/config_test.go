@@ -97,6 +97,9 @@ func TestSanitizers(t *testing.T) {
 
 func TestOfflinePolicy(t *testing.T) {
 	cfg := Default()
+	if cfg.OfflinePolicyMillis() != 300000 {
+		t.Fatal("default browser offline policy must stop video after five minutes")
+	}
 	cfg.BrowserOfflinePolicy = OfflineFiveMinutes
 	if cfg.OfflinePolicyMillis() != 300000 {
 		t.Fatal("5min policy")

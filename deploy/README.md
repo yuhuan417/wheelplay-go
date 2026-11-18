@@ -100,6 +100,9 @@ $EDITOR /var/lib/wheelplay/config.json
 
 | 键 | 值 | 说明 |
 |---|---|---|
+| `autoConnect` | `true` | 服务启动时建立蓝牙 iAP2、下发 Wi-Fi 凭据；等待浏览器点击“启动显示”才发送 `0x4301` 并启动视频。iPhone 是否提前加入 Wi-Fi 取决于 iOS |
+| `autoStartOnBoot` | `false` | 开启后服务启动即建立完整 CarPlay 视频会话；优先于 `autoConnect` |
+| `browserOfflinePolicy` | `5min` | 浏览器断开后等待 5 分钟停止 CarPlay 视频，保留蓝牙控制链路和 Wi-Fi 连接 |
 | `btTetherEnabled` | `false` | 启用本程序的 DNSPod/ACME 续签调度；系统已建立的 `bnep` 会被复用。此项不控制系统 tether 服务本身 |
 | `ownDomain` | 按需 | `zone` + `record` 配访问域名，填 `secretId`、`secretKey` 和可选 `email` 后启用 DNSPod/ACME；A 记录设置为 `6.6.6.6` |
 

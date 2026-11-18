@@ -31,6 +31,7 @@ const (
 	PhaseWaitingPhone     = "waiting-for-paired-iphone"
 	PhaseConnectingBT     = "connecting-bluetooth"
 	PhaseRunningWireless  = "running-wireless"
+	PhaseWaitingDisplay   = "waiting-for-display"
 	PhaseRetrying         = "retrying"
 	PhaseWirelessActive   = "wireless-active"
 	PhaseWirelessFallback = "wireless-active-fallback"
@@ -103,26 +104,30 @@ type Controller struct {
 	// (AirPlayPersistence.saveLastDisplaySize).
 	DisplaySizeSink func(width, height int)
 
-	mu                 sync.Mutex
-	closed             bool
-	started            bool
-	generation         uint64
-	handoffRequested   bool
-	tunnelReady        bool
-	activeReported     bool
-	fallbackReported   bool
-	frameRendered      atomic.Bool
-	btSession          *iap2.Iap2Session
-	btStream           iap2.DuplexStream
-	tunnelSession      *iap2.Iap2Session
-	recoveryBudget     int
-	phase              string
-	firstTCPTimer      *time.Timer
-	firstTCPGeneration uint64
-	firstTCPAt         time.Time
-	stopCh             chan struct{}
-	touchQueue         *TouchDispatchQueue
-	activeSession      *airplay.Session
+	displayMu             sync.Mutex // serialize browser starts and offline video stops
+	mu                    sync.Mutex
+	closed                bool
+	started               bool
+	wirelessBringupActive bool
+	displayRequested      bool
+	displayRevision       uint64
+	generation            uint64
+	handoffRequested      bool
+	tunnelReady           bool
+	activeReported        bool
+	fallbackReported      bool
+	frameRendered         atomic.Bool
+	btSession             *iap2.Iap2Session
+	btStream              iap2.DuplexStream
+	tunnelSession         *iap2.Iap2Session
+	recoveryBudget        int
+	phase                 string
+	firstTCPTimer         *time.Timer
+	firstTCPGeneration    uint64
+	firstTCPAt            time.Time
+	stopCh                chan struct{}
+	touchQueue            *TouchDispatchQueue
+	activeSession         *airplay.Session
 }
 
 // bridgeTransport adapts the AirPlay tunnel bridge to an iAP2 duplex stream.
@@ -213,6 +218,8 @@ func friendlyStage(phase, errText string) string {
 		return "正在连接 iPhone 蓝牙…"
 	case PhaseRunningWireless:
 		return "无线 CarPlay 建立中…"
+	case PhaseWaitingDisplay:
+		return "蓝牙预连接就绪，等待浏览器启动显示"
 	case PhaseRetrying:
 		return "CarPlay 握手未完成，正在重试…"
 	case PhaseWirelessActive:
@@ -232,12 +239,23 @@ func friendlyStage(phase, errText string) string {
 
 // Start begins the wireless bring-up on a background goroutine.
 func (c *Controller) Start() bool {
+	return c.start(true)
+}
+
+// PrepareConnection provisions Wi-Fi over Bluetooth but waits for a browser
+// request before sending CarPlay StartSession or accepting AirPlay video.
+func (c *Controller) PrepareConnection() bool {
+	return c.start(false)
+}
+
+func (c *Controller) start(display bool) bool {
 	c.mu.Lock()
 	if c.closed || c.started {
 		c.mu.Unlock()
 		return false
 	}
 	c.started = true
+	c.displayRequested = display
 	if c.generation == 0 {
 		c.generation = 1
 	}
@@ -250,12 +268,24 @@ func (c *Controller) Start() bool {
 // RequestConnection starts the controller or restarts an idle bring-up attempt.
 // It leaves an active AirPlay session and an in-flight AirPlay TCP handshake alone.
 func (c *Controller) RequestConnection() string {
+	c.displayMu.Lock()
+	defer c.displayMu.Unlock()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return "连接控制器已关闭，请检查设备服务"
 	}
-	if c.activeSession != nil {
+	if c.started && !c.displayRequested {
+		if c.wirelessBringupActive && (c.btSession == nil || !c.btSession.Link().IsDead()) ||
+			c.btSession != nil && !c.btSession.Link().IsDead() {
+			c.displayRequested = true
+			c.displayRevision++
+			c.mu.Unlock()
+			return "正在通过已有蓝牙连接启动 CarPlay 画面"
+		}
+	}
+	c.displayRequested = true
+	if c.activeSession != nil && !c.activeSession.IsClosed() {
 		c.mu.Unlock()
 		return "CarPlay 已连接，等待画面或继续使用当前会话"
 	}
@@ -300,6 +330,20 @@ func (c *Controller) stale(generation uint64) bool {
 
 // runWireless is the bring-up sequence (CarPlayController.runWireless).
 func (c *Controller) runWireless(generation uint64) {
+	c.mu.Lock()
+	if c.closed || c.generation != generation {
+		c.mu.Unlock()
+		return
+	}
+	c.wirelessBringupActive = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.generation == generation {
+			c.wirelessBringupActive = false
+		}
+		c.mu.Unlock()
+	}()
 	c.setStatus(PhaseDiscoveringMfi, "")
 	if c.mfi == nil {
 		c.fail(generation, "MFi coprocessor client is unavailable", false)
@@ -325,13 +369,7 @@ func (c *Controller) runWireless(generation uint64) {
 	}
 	c.setStatus(PhaseHotspotReady, hotspot.SSID)
 
-	// 3. Bind the AirPlay listener on the hotspot address.
-	if err := c.startAirPlayListener(hotspot, generation); err != nil {
-		c.fail(generation, err.Error(), true)
-		return
-	}
-
-	// 4. Bluetooth transport + iAP2 wireless control.
+	// 3. Bluetooth transport + iAP2 wireless control.
 	c.setStatus(PhaseConnectingBT, "")
 	stream, err := c.opener.Open(c.BluetoothAddress, RFCOMMConnectTimeout)
 	if c.stale(generation) {
@@ -363,14 +401,30 @@ func (c *Controller) runWireless(generation uint64) {
 	c.mu.Unlock()
 	c.setStatus(PhaseRunningWireless, "")
 
-	// 5. Wireless control loop on the Bluetooth channel (5 min timeout).
+	// Keep the prepared control link alive across browser idle periods.
 	endpoint := c.endpointFor(hotspot)
-	result := iap2.RunWirelessControl(btSession, c.identification(), c.mfi, endpoint, 300*time.Second, iap2.ControlCallbacks{
+	result := iap2.RunWirelessControl(btSession, c.identification(), c.mfi, endpoint, iap2.NoTimeout, iap2.ControlCallbacks{
+		StartSessionAllowed: func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.closed && c.generation == generation && c.displayRequested
+		},
+		StartSessionRevision: func() uint64 {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.displayRevision
+		},
+		OnStartSessionDeferred: func() {
+			if !c.stale(generation) {
+				c.setStatus(PhaseWaitingDisplay, "")
+			}
+		},
 		BeforeStartSession: func() error {
 			if c.stale(generation) {
 				return errors.New("controller closed")
 			}
-			return nil
+			c.setStatus(PhaseRunningWireless, "")
+			return c.startAirPlayListener(hotspot, generation)
 		},
 		OnStartSessionSent: func() { c.armFirstTCPWatchdog(generation) },
 		OnReady:            func() {},
@@ -458,6 +512,10 @@ func (c *Controller) startAirPlayListener(hotspot HotspotInfo, generation uint64
 	}
 	airCfg := *c.cfg
 	listener := airplay.NewListener(&airCfg, c.identity, c.pairings, c.mfi, c.sessionListener(generation), c.media, c.logger)
+	if err := listener.Listen(hotspot.HostAddress, airCfg.Port); err != nil {
+		c.mu.Unlock()
+		return err
+	}
 	c.airplayLn = listener
 	c.mu.Unlock()
 	go func() {
@@ -472,6 +530,11 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 	adapter := &airplay.ListenerAdapter{}
 	adapter.OnTCPAcceptedFn = func(s *airplay.Session) {
 		c.mu.Lock()
+		if s != nil && (c.closed || c.generation != generation || !c.displayRequested) {
+			c.mu.Unlock()
+			s.Close()
+			return
+		}
 		c.firstTCPGeneration = generation
 		c.firstTCPAt = time.Now()
 		if c.firstTCPTimer != nil {
@@ -482,10 +545,20 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 		c.logger("airplay tcp connected; startup watchdog cleared")
 	}
 	adapter.OnSessionActiveFn = func(s *airplay.Session) {
+		c.displayMu.Lock()
+		defer c.displayMu.Unlock()
 		c.logger("airplay RTSP session active")
 		c.mu.Lock()
+		if s != nil && (c.closed || c.generation != generation || !c.displayRequested) {
+			c.mu.Unlock()
+			s.Close()
+			return
+		}
 		c.activeSession = s
 		c.mu.Unlock()
+		if c.session != nil {
+			c.session.SetStreaming(true)
+		}
 		// Remember the negotiated size before any viewport change can rebuild
 		// the stack at a different one (CarPlayHostActivity.onSessionActive).
 		if c.DisplaySizeSink != nil && c.session != nil {
@@ -547,7 +620,9 @@ func (c *Controller) applyDisplaySize(width, height int) {
 	c.cfg.Main.WidthPixels = width
 	c.cfg.Main.HeightPixels = height
 	c.cfg.Main.HeightPhysicalMM = airplay.ResolvePhysicalHeightMM(c.cfg.Main.WidthPhysicalMM, width, height)
-	restart := c.started && !c.closed
+	// Before StartSession no display has been advertised yet; adopt the
+	// browser's size without discarding the prepared Bluetooth connection.
+	restart := c.started && !c.closed && c.airplayLn != nil
 	var generation uint64
 	var timer *time.Timer
 	if restart {
@@ -644,7 +719,7 @@ func (c *Controller) openTunnelControl(bridge *airplay.TunnelBridge) bool {
 		c.logControlResult(endpoint.SSID, result)
 		if result.Terminal == iap2.TerminalChannelClosed {
 			c.mu.Lock()
-			fallback := c.fallbackReported
+			fallback := c.fallbackReported || c.tunnelSession != session || !c.displayRequested || c.closed || c.generation != generation
 			c.mu.Unlock()
 			if !fallback {
 				c.fail(generation, "Wireless iAP2 tunnel closed", true)
@@ -665,6 +740,8 @@ func (c *Controller) endpointForTunnel() *iap2.WirelessCarPlayEndpoint {
 
 // completeHandoff closes the Bluetooth bootstrap once the tunnel is ready.
 func (c *Controller) completeHandoff(generation uint64) {
+	c.displayMu.Lock()
+	defer c.displayMu.Unlock()
 	c.mu.Lock()
 	if c.closed || c.generation != generation || !c.handoffRequested {
 		c.mu.Unlock()
@@ -674,7 +751,9 @@ func (c *Controller) completeHandoff(generation uint64) {
 	c.activeReported = true
 	c.mu.Unlock()
 	if first {
-		c.closeBluetooth()
+		// Retain the Bluetooth control link so an offline video stop can
+		// close the Wi-Fi tunnel and later send StartSession without pairing
+		// or provisioning Wi-Fi again. The system still owns PAN and the AP.
 		c.setStatus(PhaseWirelessActive, "")
 	}
 }
@@ -697,13 +776,13 @@ func (c *Controller) closeBluetooth() {
 // armFirstTCPWatchdog starts the 30 s no-AirPlay-TCP timer.
 func (c *Controller) armFirstTCPWatchdog(generation uint64) {
 	c.mu.Lock()
-	if c.firstTCPTimer != nil {
+	if c.closed || c.generation != generation || !c.displayRequested || c.firstTCPTimer != nil {
 		c.mu.Unlock()
 		return
 	}
 	c.firstTCPTimer = time.AfterFunc(FirstTCPTimeout, func() {
 		c.mu.Lock()
-		if c.firstTCPGeneration == generation {
+		if c.closed || c.generation != generation || !c.displayRequested || c.firstTCPGeneration == generation {
 			c.mu.Unlock()
 			return
 		}
@@ -857,6 +936,46 @@ func (c *Controller) SendMediaKey(index byte) bool {
 		return false
 	}
 	return session.SendMedia(index)
+}
+
+// StopVideo returns to the prepared state without closing Bluetooth or the AP.
+// The next browser request releases the retained iAP2 StartSession gate.
+func (c *Controller) StopVideo() {
+	c.displayMu.Lock()
+	defer c.displayMu.Unlock()
+	c.mu.Lock()
+	if c.closed || !c.displayRequested {
+		c.mu.Unlock()
+		return
+	}
+	c.displayRequested = false
+	listener, active, tunnel, timer := c.airplayLn, c.activeSession, c.tunnelSession, c.firstTCPTimer
+	c.airplayLn, c.activeSession, c.tunnelSession, c.firstTCPTimer = nil, nil, nil, nil
+	c.firstTCPGeneration = 0
+	c.firstTCPAt = time.Time{}
+	c.tunnelReady, c.handoffRequested = false, false
+	c.activeReported, c.fallbackReported = false, false
+	c.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	c.touchQueue.Reset()
+	if tunnel != nil {
+		tunnel.Close()
+	}
+	if listener != nil {
+		listener.Close()
+	}
+	if active != nil {
+		active.Close()
+	}
+	if c.session != nil {
+		c.session.SetStreaming(false)
+		c.session.SetVideoActive(false)
+		c.session.Video().Stop(airplay.StreamScreenMain)
+	}
+	c.setStatus(PhaseWaitingDisplay, "")
+	c.logger("browser offline grace expired; video stopped, Bluetooth and Wi-Fi retained")
 }
 
 // Close terminates the controller.

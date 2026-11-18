@@ -53,13 +53,13 @@ type Config struct {
 	ManualHotspotPassphrase string `json:"manualHotspotPassphrase"`
 	ManualHotspotChannel    int    `json:"manualHotspotChannel"` // 0 = auto
 	BluetoothDeviceAddress  string `json:"bluetoothDeviceAddress"`
-	AutoConnect             bool   `json:"autoConnect"`
+	AutoConnect             bool   `json:"autoConnect"` // prepare Bluetooth/Wi-Fi at startup; wait for browser to start CarPlay
 
 	// Appearance and behaviour.
 	CarPlayAppearance    string `json:"carplayAppearance"`    // day|night
 	BrowserOfflinePolicy string `json:"browserOfflinePolicy"` // keep|1min|5min
 	DebugLogsEnabled     bool   `json:"debugLogsEnabled"`
-	AutoStartOnBoot      bool   `json:"autoStartOnBoot"`
+	AutoStartOnBoot      bool   `json:"autoStartOnBoot"` // start the full CarPlay/video session at startup
 
 	// Web listening.
 	HTTPPort     int    `json:"httpPort"`  // default 8080
@@ -146,7 +146,7 @@ func Default() Config {
 		HideBottomBar:          true,
 		ManualHotspotChannel:   0,
 		CarPlayAppearance:      AppearanceDay,
-		BrowserOfflinePolicy:   OfflineKeep,
+		BrowserOfflinePolicy:   OfflineFiveMinutes,
 		HTTPPort:               8080,
 		HTTPSPort:              8443,
 		HTTPSEnabled:           true,

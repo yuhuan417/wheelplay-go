@@ -167,6 +167,38 @@ func TestLateInstalledHooksReceiveTouchAndVideoRecovery(t *testing.T) {
 	}
 }
 
+func TestBrowserOfflineTimeoutResetsOnReconnect(t *testing.T) {
+	session := NewSession(nil, 1280, 720)
+	defer session.Close()
+	hooks := &offlineTestHooks{}
+	session.SetHooks(hooks)
+	session.SetOfflinePolicy(20)
+	session.SetStreaming(true)
+
+	viewer := new(int)
+	session.AddViewer(viewer)
+	time.Sleep(35 * time.Millisecond)
+	if got := hooks.timeouts.Load(); got != 0 {
+		t.Fatalf("offline timeout fired with a viewer connected: %d", got)
+	}
+	session.RemoveViewer(viewer)
+	deadline := time.Now().Add(time.Second)
+	for hooks.timeouts.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := hooks.timeouts.Load(); got != 1 {
+		t.Fatalf("offline timeout count = %d, want 1", got)
+	}
+}
+
+type offlineTestHooks struct{ timeouts atomic.Int32 }
+
+func (*offlineTestHooks) RequestPhoneConnection() string   { return "" }
+func (*offlineTestHooks) SendTouch([]airplay.Contact) bool { return false }
+func (*offlineTestHooks) ApplyViewport(int, int)           {}
+func (h *offlineTestHooks) BrowserOfflineTimeout()         { h.timeouts.Add(1) }
+func (*offlineTestHooks) RequestKeyframe()                 {}
+
 func TestTouchLeaseFixedSlots(t *testing.T) {
 	var sent [][]airplay.Contact
 	lease := &TouchLease{}

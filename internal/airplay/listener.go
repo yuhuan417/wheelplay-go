@@ -40,20 +40,33 @@ func NewListener(cfg *Config, identity *Identity, pairings *PairingStore, mfi Mf
 	}
 }
 
-// Serve binds the address and accepts connections until Close.
-func (l *Listener) Serve(bind net.IP, port int) error {
+// Listen binds synchronously so CarPlay StartSession can be sent only after
+// the advertised RTSP endpoint is ready. Serve reuses this listener.
+func (l *Listener) Listen(bind net.IP, port int) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return fmt.Errorf("airplay listener closed")
+	}
+	if l.ln != nil {
+		return nil
+	}
 	addr := &net.TCPAddr{IP: bind, Port: port}
 	ln, err := net.ListenTCP("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("airplay listen: %w", err)
 	}
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		_ = ln.Close()
-		return fmt.Errorf("airplay listener closed")
-	}
 	l.ln = ln
+	return nil
+}
+
+// Serve binds the address (unless already listening) and accepts until Close.
+func (l *Listener) Serve(bind net.IP, port int) error {
+	if err := l.Listen(bind, port); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	ln := l.ln
 	l.mu.Unlock()
 	l.logger(fmt.Sprintf("airplay listening on %s:%d", bind, port))
 	for {
