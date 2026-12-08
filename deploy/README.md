@@ -37,6 +37,13 @@ hostapd -B /etc/hostapd/hostapd.conf
 `server=/captive.apple.com/...` 或 `address=/captive.apple.com/...` 规则，再重启
 dnsmasq；只替换二进制不会移除系统遗留的 Apple DNS 定向规则。
 
+程序在 AirPlay CarPlay 会话通过鉴权激活后，会自动通过 `/proc/net/arp` 反查
+iPhone 在 AP 网口上的 MAC，并将其持久化写入
+`/etc/dnsmasq.d/wheelplay-carplay-dhcp.conf`（仅对已记录的 iPhone 抑制 DHCP
+Option 3 网关与 Option 6 DNS；写入前先读取比对，已存在则不写盘以减少 eMMC
+磨损）。下次设备重启启动 `dnsmasq` 后生效，使 iPhone 自动把该 Wi-Fi 仅用于
+CarPlay 并继续走蜂窝网络上网，车机侧的网关、DNS 与 NAT 不受影响。
+
 ```bash
 dnsmasq --test && systemctl restart dnsmasq
 ```

@@ -104,6 +104,10 @@ type Controller struct {
 	// (AirPlayPersistence.saveLastDisplaySize).
 	DisplaySizeSink func(width, height int)
 
+	// CarPlayPeerSink observes the peer IP of an authenticated CarPlay AirPlay
+	// session once it becomes active (e.g. to persist DHCP no-gateway rules).
+	CarPlayPeerSink func(ip net.IP)
+
 	displayMu             sync.Mutex // serialize browser starts and offline video stops
 	mu                    sync.Mutex
 	closed                bool
@@ -564,6 +568,11 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 		if c.DisplaySizeSink != nil && c.session != nil {
 			if width, height := c.session.Size(); width > 0 && height > 0 {
 				c.DisplaySizeSink(width, height)
+			}
+		}
+		if c.CarPlayPeerSink != nil && s != nil {
+			if ip := s.RemoteIP(); ip != nil {
+				c.CarPlayPeerSink(ip)
 			}
 		}
 		// Budget resets after a stable session.

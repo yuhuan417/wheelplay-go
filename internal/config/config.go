@@ -75,7 +75,8 @@ type Config struct {
 	BtTetherDeviceMAC  string `json:"btTetherDeviceMac"`
 	RenewalWindowHours int    `json:"renewalWindowHours"` // default 6
 	RenewOnlyIdle      bool   `json:"renewOnlyIdle"`
-	HostapdConf        string `json:"hostapdConf"` // default /etc/hostapd/hostapd.conf
+	HostapdConf        string `json:"hostapdConf"`     // default /etc/hostapd/hostapd.conf
+	CarPlayDHCPConf    string `json:"carplayDhcpConf"` // default /etc/dnsmasq.d/wheelplay-carplay-dhcp.conf
 }
 
 // OwnDomainSettings mirrors OwnDomainSettings.kt (DNSPod over the Tencent
@@ -217,6 +218,9 @@ func (c *Config) normalize() {
 	}
 	if c.HostapdConf == "" {
 		c.HostapdConf = "/etc/hostapd/hostapd.conf"
+	}
+	if c.CarPlayDHCPConf == "" {
+		c.CarPlayDHCPConf = "/etc/dnsmasq.d/wheelplay-carplay-dhcp.conf"
 	}
 	if c.SafeAreas == nil {
 		c.SafeAreas = make(map[string]string)

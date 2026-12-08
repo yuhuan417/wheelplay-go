@@ -91,6 +91,25 @@ func NewSession(conn net.Conn, cfg *Config, identity *Identity, pairings *Pairin
 // ID returns the session identifier.
 func (s *Session) ID() string { return s.id }
 
+// RemoteIP returns the peer IP address of the RTSP control connection, or nil.
+func (s *Session) RemoteIP() net.IP {
+	if s == nil || s.conn == nil {
+		return nil
+	}
+	addr := s.conn.RemoteAddr()
+	if addr == nil {
+		return nil
+	}
+	if tcp, ok := addr.(*net.TCPAddr); ok {
+		return tcp.IP
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return nil
+	}
+	return net.ParseIP(host)
+}
+
 // Config returns the accessory configuration.
 func (s *Session) Config() *Config { return s.cfg }
 

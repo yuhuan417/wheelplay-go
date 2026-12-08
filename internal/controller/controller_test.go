@@ -504,3 +504,44 @@ func TestFirstAirPlayTCPStopsStartupWatchdog(t *testing.T) {
 		t.Fatal("a generation with an accepted AirPlay TCP must not be recovered")
 	}
 }
+
+type stubPeerConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c stubPeerConn) RemoteAddr() net.Addr { return c.remote }
+func (c stubPeerConn) Close() error         { return nil }
+
+func TestCarPlayPeerSinkReceivesAuthenticatedPeerIP(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	ctrl := NewController(&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil,
+		session, NewSink(session), nil, nil)
+	defer ctrl.Close()
+	ctrl.mu.Lock()
+	ctrl.generation = 1
+	ctrl.displayRequested = true
+	ctrl.mu.Unlock()
+
+	var observed []string
+	ctrl.CarPlayPeerSink = func(ip net.IP) {
+		observed = append(observed, ip.String())
+	}
+
+	airSess := airplay.NewSession(
+		stubPeerConn{remote: &net.TCPAddr{IP: net.ParseIP("192.168.50.88"), Port: 54321}},
+		&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil,
+	)
+	listener := ctrl.sessionListener(1).(*airplay.ListenerAdapter)
+	listener.OnSessionActiveFn(airSess)
+
+	if len(observed) != 1 || observed[0] != "192.168.50.88" {
+		t.Fatalf("observed peers = %v, want [192.168.50.88]", observed)
+	}
+}

@@ -242,6 +242,19 @@ func main() {
 			logger("display size: %s", err.Error())
 		}
 	}
+	carplayDHCP := topology.NewCarPlayDHCPStore(cfg.CarPlayDHCPConf, func() string {
+		if iface := hotspotInterface(cfg.HostapdConf); iface != nil {
+			return iface.Name
+		}
+		return ""
+	})
+	ctrl.CarPlayPeerSink = func(ip net.IP) {
+		if mac, written, err := carplayDHCP.RecordPeerIP(ip); err != nil {
+			logger("carplay dhcp: failed to record peer %s: %s", ip.String(), err.Error())
+		} else if written {
+			logger("carplay dhcp: recorded iPhone MAC %s in %s (takes effect on next boot)", mac, cfg.CarPlayDHCPConf)
+		}
+	}
 	webSession.SetHooks(&appHooks{ctrl: ctrl, cfg: &cfg, dataDir: *dataDir, session: webSession})
 	go ctrl.RunTouchLoop()
 
