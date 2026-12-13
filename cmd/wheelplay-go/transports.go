@@ -58,18 +58,70 @@ func (t ttyStream) Recv(maxBytes int, timeout time.Duration) ([]byte, error) {
 func (t ttyStream) Close() error { return t.file.Close() }
 
 // bluetoothSocketStream carries RFCOMM data directly over its AF_BLUETOOTH fd.
+// Close wakes any goroutine blocked in Poll via wakeR/wakeW, initiates RFCOMM
+// DISC with Shutdown(SHUT_RDWR), waits for in-flight syscalls to leave fd, and
+// only then closes fd so the kernel releases the DLC immediately without fd
+// reuse races.
 type bluetoothSocketStream struct {
-	fd   int
+	fd      int
+	wakeR   int
+	wakeW   int
+	onClose func()
+
+	mu     sync.Mutex
+	closed bool
+	active int
+	cond   *sync.Cond
+
 	once sync.Once
 	err  error
 }
 
+func newBluetoothSocketStream(fd int, onClose func()) (*bluetoothSocketStream, error) {
+	var wake [2]int
+	if err := unix.Pipe2(wake[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		return nil, fmt.Errorf("RFCOMM wake pipe: %w", err)
+	}
+	s := &bluetoothSocketStream{
+		fd:      fd,
+		wakeR:   wake[0],
+		wakeW:   wake[1],
+		onClose: onClose,
+	}
+	s.cond = sync.NewCond(&s.mu)
+	return s, nil
+}
+
+func (s *bluetoothSocketStream) acquire() (int, int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.fd < 0 {
+		return -1, -1, false
+	}
+	s.active++
+	return s.fd, s.wakeR, true
+}
+
+func (s *bluetoothSocketStream) release() {
+	s.mu.Lock()
+	s.active--
+	if s.closed && s.active == 0 {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
 func (s *bluetoothSocketStream) Send(data []byte) error {
+	fd, wakeR, ok := s.acquire()
+	if !ok {
+		return fmt.Errorf("RFCOMM socket closed")
+	}
+	defer s.release()
 	for len(data) > 0 {
-		if err := s.wait(unix.POLLOUT, 5*time.Second); err != nil {
+		if err := s.wait(fd, wakeR, unix.POLLOUT, 5*time.Second); err != nil {
 			return err
 		}
-		n, err := unix.Write(s.fd, data)
+		n, err := unix.Write(fd, data)
 		if err == unix.EINTR || err == unix.EAGAIN || err == unix.EWOULDBLOCK {
 			continue
 		}
@@ -88,16 +140,21 @@ func (s *bluetoothSocketStream) Recv(maxBytes int, timeout time.Duration) ([]byt
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("RFCOMM read size must be positive")
 	}
+	fd, wakeR, ok := s.acquire()
+	if !ok {
+		return nil, fmt.Errorf("RFCOMM socket closed")
+	}
+	defer s.release()
 	deadline := time.Now().Add(timeout)
 	buf := make([]byte, maxBytes)
 	for {
-		if err := s.wait(unix.POLLIN, time.Until(deadline)); err != nil {
+		if err := s.wait(fd, wakeR, unix.POLLIN, time.Until(deadline)); err != nil {
 			if err == errPollTimeout {
 				return nil, nil
 			}
 			return nil, err
 		}
-		n, err := unix.Read(s.fd, buf)
+		n, err := unix.Read(fd, buf)
 		if err == unix.EINTR || err == unix.EAGAIN || err == unix.EWOULDBLOCK {
 			continue
 		}
@@ -111,7 +168,7 @@ func (s *bluetoothSocketStream) Recv(maxBytes int, timeout time.Duration) ([]byt
 	}
 }
 
-func (s *bluetoothSocketStream) wait(events int16, timeout time.Duration) error {
+func (s *bluetoothSocketStream) wait(fd, wakeR int, events int16, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		remaining := time.Until(deadline)
@@ -122,13 +179,19 @@ func (s *bluetoothSocketStream) wait(events int16, timeout time.Duration) error 
 		if ms < 1 {
 			ms = 1
 		}
-		fds := []unix.PollFd{{Fd: int32(s.fd), Events: events}}
+		fds := []unix.PollFd{
+			{Fd: int32(fd), Events: events},
+			{Fd: int32(wakeR), Events: unix.POLLIN},
+		}
 		_, err := unix.Poll(fds, ms)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil {
 			return err
+		}
+		if fds[1].Revents != 0 {
+			return fmt.Errorf("RFCOMM socket closed")
 		}
 		if fds[0].Revents == 0 {
 			return errPollTimeout
@@ -143,7 +206,43 @@ func (s *bluetoothSocketStream) wait(events int16, timeout time.Duration) error 
 var errPollTimeout = fmt.Errorf("RFCOMM socket poll timed out")
 
 func (s *bluetoothSocketStream) Close() error {
-	s.once.Do(func() { s.err = unix.Close(s.fd) })
+	s.once.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		fd := s.fd
+		wakeW := s.wakeW
+		s.mu.Unlock()
+
+		if wakeW >= 0 {
+			_, _ = unix.Write(wakeW, []byte{1})
+		}
+		if fd >= 0 {
+			_ = unix.Shutdown(fd, unix.SHUT_RDWR)
+		}
+
+		s.mu.Lock()
+		for s.active > 0 {
+			s.cond.Wait()
+		}
+		s.fd = -1
+		wakeR := s.wakeR
+		s.wakeR = -1
+		s.wakeW = -1
+		s.mu.Unlock()
+
+		if fd >= 0 {
+			s.err = unix.Close(fd)
+		}
+		if wakeR >= 0 {
+			_ = unix.Close(wakeR)
+		}
+		if wakeW >= 0 {
+			_ = unix.Close(wakeW)
+		}
+		if s.onClose != nil {
+			s.onClose()
+		}
+	})
 	return s.err
 }
 

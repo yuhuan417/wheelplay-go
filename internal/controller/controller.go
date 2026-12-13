@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -46,6 +47,7 @@ const (
 	FirstTCPTimeout        = 30 * time.Second
 	ReusedFirstTCPTimeout  = 12 * time.Second
 	PreparedStartTimeout   = 8 * time.Second
+	PreparedMaxIdle        = 3 * time.Minute
 	WirelessHandoffTimeout = 45 * time.Second
 	RFCOMMConnectTimeout   = 15 * time.Second
 	StableSessionMillis    = 60 * time.Second
@@ -56,6 +58,13 @@ const (
 // TransportOpener opens the Bluetooth iAP2 byte transport to the iPhone.
 type TransportOpener interface {
 	Open(address string, timeout time.Duration) (iap2.DuplexStream, error)
+}
+
+// ContextTransportOpener is an optional extension of TransportOpener that
+// cancels an in-flight Bluetooth connect when a controller generation is
+// superseded or closed.
+type ContextTransportOpener interface {
+	OpenContext(ctx context.Context, address string, timeout time.Duration) (iap2.DuplexStream, error)
 }
 
 // HotspotInfo describes the accessory's hotspot side.
@@ -116,6 +125,7 @@ type Controller struct {
 	started               bool
 	wirelessBringupActive bool
 	preparedReady         bool
+	preparedAt            time.Time
 	reusedStart           bool
 	displayRequested      bool
 	displayRevision       uint64
@@ -127,6 +137,8 @@ type Controller struct {
 	frameRendered         atomic.Bool
 	btSession             *iap2.Iap2Session
 	btStream              iap2.DuplexStream
+	cancelOpen            context.CancelFunc
+	openDone              chan struct{}
 	tunnelSession         *iap2.Iap2Session
 	recoveryBudget        int
 	phase                 string
@@ -136,6 +148,9 @@ type Controller struct {
 	firstTCPTimeout       time.Duration
 	reusedFirstTCPTimeout time.Duration
 	preparedStartTimeout  time.Duration
+	preparedMaxIdle       time.Duration
+	retryDelay            time.Duration
+	busyRetryDelay        time.Duration
 	stopCh                chan struct{}
 	touchQueue            *TouchDispatchQueue
 	activeSession         *airplay.Session
@@ -256,6 +271,33 @@ func (c *Controller) getPreparedStartTimeout() time.Duration {
 	return PreparedStartTimeout
 }
 
+func (c *Controller) getPreparedMaxIdle() time.Duration {
+	if c.preparedMaxIdle > 0 {
+		return c.preparedMaxIdle
+	}
+	return PreparedMaxIdle
+}
+
+func (c *Controller) getRetryDelay(message string) time.Duration {
+	if strings.Contains(strings.ToLower(message), "resource busy") {
+		if c.busyRetryDelay > 0 {
+			return c.busyRetryDelay
+		}
+		return 4 * time.Second
+	}
+	if c.retryDelay > 0 {
+		return c.retryDelay
+	}
+	return 2 * time.Second
+}
+
+func (c *Controller) openTransport(ctx context.Context, address string, timeout time.Duration) (iap2.DuplexStream, error) {
+	if opener, ok := c.opener.(ContextTransportOpener); ok {
+		return opener.OpenContext(ctx, address, timeout)
+	}
+	return c.opener.Open(address, timeout)
+}
+
 func friendlyStage(phase, errText string) string {
 	switch phase {
 	case PhaseDiscoveringMfi:
@@ -331,7 +373,8 @@ func (c *Controller) RequestConnection() string {
 	}
 	if c.started && !c.displayRequested {
 		btAlive := btSessionAlive(c.btSession)
-		if (c.wirelessBringupActive && (c.btSession == nil || btAlive)) || btAlive {
+		preparedFresh := !c.preparedReady || c.preparedAt.IsZero() || time.Since(c.preparedAt) < c.getPreparedMaxIdle()
+		if preparedFresh && ((c.wirelessBringupActive && (c.btSession == nil || btAlive)) || btAlive) {
 			c.displayRequested = true
 			c.displayRevision++
 			c.recoveryBudget = MaxStartupRetries
@@ -406,13 +449,13 @@ func (c *Controller) runWireless(generation uint64) {
 		}
 		c.mu.Unlock()
 	}()
-	c.setStatus(PhaseDiscoveringMfi, "")
+	c.setStatusForGeneration(generation, PhaseDiscoveringMfi, "")
 	if c.mfi == nil {
 		c.fail(generation, "MFi coprocessor client is unavailable", false)
 		return
 	}
-	c.setStatus(PhaseMfiReady, "")
-	c.setStatus(PhaseWaitingPhone, "")
+	c.setStatusForGeneration(generation, PhaseMfiReady, "")
+	c.setStatusForGeneration(generation, PhaseWaitingPhone, "")
 
 	// 1. Wait for STA association before Bluetooth (single-radio channel
 	// settles first; internet reachability is not required).
@@ -429,28 +472,73 @@ func (c *Controller) runWireless(generation uint64) {
 		c.fail(generation, err.Error(), true)
 		return
 	}
-	c.setStatus(PhaseHotspotReady, hotspot.SSID)
+	c.setStatusForGeneration(generation, PhaseHotspotReady, hotspot.SSID)
 
 	// 3. Bluetooth transport + iAP2 wireless control.
-	c.setStatus(PhaseConnectingBT, "")
-	stream, err := c.opener.Open(c.BluetoothAddress, RFCOMMConnectTimeout)
-	if c.stale(generation) {
-		if stream != nil {
-			_ = stream.Close()
+	// Wait for any superseded generation's cancelled RFCOMM connect to close
+	// its socket before opening a new one on the same channel.
+	c.setStatusForGeneration(generation, PhaseConnectingBT, "")
+	for {
+		c.mu.Lock()
+		if c.closed || c.generation != generation {
+			c.mu.Unlock()
+			return
 		}
+		prevDone := c.openDone
+		if prevDone == nil {
+			break
+		}
+		c.mu.Unlock()
+		select {
+		case <-prevDone:
+		case <-c.stopCh:
+			return
+		}
+	}
+	openCtx, cancelOpen := context.WithCancel(context.Background())
+	openDone := make(chan struct{})
+	c.cancelOpen = cancelOpen
+	c.openDone = openDone
+	c.mu.Unlock()
+
+	stream, err := c.openTransport(openCtx, c.BluetoothAddress, RFCOMMConnectTimeout)
+
+	cancelOpen()
+	c.mu.Lock()
+	stale := c.closed || c.generation != generation
+	if !stale && err == nil {
+		c.btStream = stream
+	}
+	c.mu.Unlock()
+	if stale && stream != nil {
+		_ = stream.Close()
+	}
+	c.mu.Lock()
+	if c.openDone == openDone {
+		c.openDone = nil
+		c.cancelOpen = nil
+	}
+	c.mu.Unlock()
+	close(openDone)
+	if stale {
 		return
 	}
 	if err != nil {
 		c.fail(generation, err.Error(), true)
 		return
 	}
-	c.mu.Lock()
-	c.btStream = stream
-	c.mu.Unlock()
 	btSession, err := iap2.OpenSession(stream, iap2.SessionConfig{}, c.logger)
-	if c.stale(generation) {
+	c.mu.Lock()
+	stale = c.closed || c.generation != generation
+	if !stale && err == nil {
+		c.btSession = btSession
+	}
+	c.mu.Unlock()
+	if stale {
 		if btSession != nil {
 			btSession.Close()
+		} else {
+			_ = stream.Close()
 		}
 		return
 	}
@@ -458,10 +546,7 @@ func (c *Controller) runWireless(generation uint64) {
 		c.fail(generation, "iAP2 蓝牙链路建立失败: "+err.Error(), true)
 		return
 	}
-	c.mu.Lock()
-	c.btSession = btSession
-	c.mu.Unlock()
-	c.setStatus(PhaseRunningWireless, "")
+	c.setStatusForGeneration(generation, PhaseRunningWireless, "")
 
 	// Keep the prepared control link alive across browser idle periods.
 	endpoint := c.endpointFor(hotspot)
@@ -502,6 +587,7 @@ func (c *Controller) runWireless(generation uint64) {
 			c.mu.Lock()
 			if !c.closed && c.generation == generation {
 				c.preparedReady = true
+				c.preparedAt = time.Now()
 			}
 			c.mu.Unlock()
 		},
@@ -524,11 +610,22 @@ func (c *Controller) runWireless(generation uint64) {
 		c.mu.Unlock()
 		if !inProgress {
 			c.fail(generation, "Wireless CarPlay control channel closed before tunnel iAP2 ready", true)
+		} else {
+			btSession.Close()
 		}
 		return
 	}
 	if result.Terminal == iap2.TerminalTimedOut {
-		c.setStatus(PhaseControlEnded, "蓝牙控制通道超时")
+		c.mu.Lock()
+		if c.closed || c.generation != generation {
+			c.mu.Unlock()
+			return
+		}
+		c.started = false
+		cleanup := c.detachStackLocked()
+		c.mu.Unlock()
+		cleanup()
+		c.setStatusForGeneration(generation, PhaseControlEnded, "蓝牙控制通道超时")
 	}
 }
 
@@ -748,7 +845,7 @@ func (c *Controller) beginHandoff(generation uint64) {
 			return
 		}
 		rendered := c.frameRendered.Load()
-		btAlive := c.btSession != nil && !c.btSession.Link().IsDead()
+		btAlive := btSessionAlive(c.btSession)
 		c.mu.Unlock()
 		if rendered && btAlive {
 			// Fallback: keep Bluetooth control alive with the video.
@@ -778,6 +875,11 @@ func (c *Controller) openTunnelControl(bridge *airplay.TunnelBridge) bool {
 		return false
 	}
 	c.mu.Lock()
+	if c.closed || c.generation != generation {
+		c.mu.Unlock()
+		session.Close()
+		return false
+	}
 	c.tunnelSession = session
 	c.mu.Unlock()
 	go func() {
@@ -911,7 +1013,7 @@ func (c *Controller) fail(generation uint64, message string, retryable bool) {
 		c.mu.Unlock()
 		c.setStatusForGeneration(newGeneration, PhaseRetrying, message)
 		cleanup()
-		time.AfterFunc(2*time.Second, func() { c.runWireless(newGeneration) })
+		time.AfterFunc(c.getRetryDelay(message), func() { c.runWireless(newGeneration) })
 		return
 	}
 	c.started = false
@@ -928,16 +1030,19 @@ func (c *Controller) detachStackLocked() func() {
 	listener := c.airplayLn
 	bt := c.btSession
 	stream := c.btStream
+	cancelOpen := c.cancelOpen
 	tunnel := c.tunnelSession
 	timer := c.firstTCPTimer
 	c.airplayLn = nil
 	c.btSession = nil
 	c.btStream = nil
+	c.cancelOpen = nil
 	c.tunnelSession = nil
 	c.firstTCPTimer = nil
 	c.firstTCPGeneration = 0
 	c.firstTCPAt = time.Time{}
 	c.preparedReady = false
+	c.preparedAt = time.Time{}
 	c.reusedStart = false
 	c.tunnelReady = false
 	c.handoffRequested = false
@@ -947,18 +1052,23 @@ func (c *Controller) detachStackLocked() func() {
 		if timer != nil {
 			timer.Stop()
 		}
+		if cancelOpen != nil {
+			cancelOpen()
+		}
 		c.touchQueue.Reset()
 		if listener != nil {
 			listener.Close()
+		}
+		// Close the raw RFCOMM stream before bt.Close() so any Send() holding
+		// LinkEngine's mutex wakes from Poll immediately.
+		if stream != nil {
+			_ = stream.Close()
 		}
 		if bt != nil {
 			bt.Close()
 		}
 		if tunnel != nil {
 			tunnel.Close()
-		}
-		if stream != nil {
-			_ = stream.Close()
 		}
 	}
 }
@@ -1073,9 +1183,11 @@ func (c *Controller) StopVideo() {
 		c.btStream = nil
 		c.started = false
 		c.preparedReady = false
+		c.preparedAt = time.Time{}
 		c.recoveryBudget = MaxStartupRetries
 	} else {
 		c.preparedReady = true
+		c.preparedAt = time.Now()
 	}
 	c.mu.Unlock()
 	if timer != nil {

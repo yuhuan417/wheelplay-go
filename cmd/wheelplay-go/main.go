@@ -5,9 +5,11 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -719,26 +721,77 @@ func normalizeBluetoothAddress(value string) string {
 	return strings.ToUpper(parsed.String())
 }
 
-// rfcommOpener opens the Bluetooth transport: a pre-bound /dev/rfcommN (see
-// README), a MAC address whose device is /dev/rfcomm0, or a TCP test address.
-type rfcommOpener struct{ channel uint8 }
+const (
+	rfcommCloseSettle  = 500 * time.Millisecond
+	rfcommBusyRetryGap = 500 * time.Millisecond
+)
+
+// rfcommOpener opens the Bluetooth transport: an AF_BLUETOOTH RFCOMM socket
+// for a MAC address, a pre-bound /dev/rfcommN, or a TCP test address.
+type rfcommOpener struct {
+	channel      uint8
+	closeSettle  time.Duration
+	busyRetryGap time.Duration
+	connectFn    func(ctx context.Context, mac net.HardwareAddr, channel uint8, timeout time.Duration, onClose func()) (iap2Stream, error)
+
+	mu           sync.Mutex
+	lastClosedAt time.Time
+}
+
+func (r *rfcommOpener) markClosed() {
+	r.mu.Lock()
+	r.lastClosedAt = time.Now()
+	r.mu.Unlock()
+}
+
+func (r *rfcommOpener) settleRemaining() time.Duration {
+	settle := r.closeSettle
+	if settle <= 0 {
+		settle = rfcommCloseSettle
+	}
+	r.mu.Lock()
+	closedAt := r.lastClosedAt
+	r.mu.Unlock()
+	if closedAt.IsZero() {
+		return 0
+	}
+	return time.Until(closedAt.Add(settle))
+}
+
+func (r *rfcommOpener) busyRetryDelay() time.Duration {
+	if r.busyRetryGap > 0 {
+		return r.busyRetryGap
+	}
+	return rfcommBusyRetryGap
+}
 
 // Open connects over the configured transport.
 func (r *rfcommOpener) Open(address string, timeout time.Duration) (iap2Stream, error) {
+	return r.OpenContext(context.Background(), address, timeout)
+}
+
+// OpenContext connects over the configured transport and aborts promptly if
+// ctx is cancelled. For RFCOMM sockets it waits briefly after a local close
+// and retries transient EBUSY while the kernel finishes RFCOMM DISC/UA.
+func (r *rfcommOpener) OpenContext(ctx context.Context, address string, timeout time.Duration) (iap2Stream, error) {
 	if address == "" {
 		return nil, fmt.Errorf("Bluetooth address not configured")
 	}
-	// A MAC address selects the bound device; it is never a TCP endpoint.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// A MAC address connects directly via AF_BLUETOOTH; it is never a TCP endpoint.
 	if mac, err := net.ParseMAC(address); err == nil {
 		channel := r.channel
 		if channel == 0 {
 			channel = 1
 		}
-		return openBluetoothRFCOMM(mac, channel, timeout)
+		return r.openBluetoothRFCOMM(ctx, mac, channel, timeout)
 	}
 	// TCP form "host:port" for development against a simulated phone.
 	if strings.Contains(address, ":") {
-		conn, err := net.DialTimeout("tcp", address, timeout)
+		dialer := net.Dialer{Timeout: timeout}
+		conn, err := dialer.DialContext(ctx, "tcp", address)
 		if err != nil {
 			return nil, err
 		}
@@ -751,18 +804,77 @@ func (r *rfcommOpener) Open(address string, timeout time.Duration) (iap2Stream, 
 	return openRFCOMM(device)
 }
 
-func openBluetoothRFCOMM(mac net.HardwareAddr, channel uint8, timeout time.Duration) (iap2Stream, error) {
+func (r *rfcommOpener) openBluetoothRFCOMM(ctx context.Context, mac net.HardwareAddr, channel uint8, timeout time.Duration) (iap2Stream, error) {
 	if len(mac) != 6 || channel < 1 || channel > 30 {
 		return nil, fmt.Errorf("invalid RFCOMM peer or channel")
 	}
+	deadline := time.Now().Add(timeout)
+	if wait := r.settleRemaining(); wait > 0 {
+		if remaining := time.Until(deadline); wait > remaining {
+			wait = remaining
+		}
+		if err := sleepContext(ctx, wait); err != nil {
+			return nil, fmt.Errorf("RFCOMM connect cancelled: %w", err)
+		}
+	}
+	connect := r.connectFn
+	if connect == nil {
+		connect = openBluetoothRFCOMMOnce
+	}
+	retryGap := r.busyRetryDelay()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("RFCOMM connect cancelled: %w", err)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("RFCOMM connect timed out after %s", timeout)
+		}
+		stream, err := connect(ctx, mac, channel, remaining, r.markClosed)
+		if err == nil {
+			return stream, nil
+		}
+		if !errors.Is(err, unix.EBUSY) {
+			return nil, err
+		}
+		remaining = time.Until(deadline)
+		if remaining <= retryGap {
+			return nil, err
+		}
+		if sleepErr := sleepContext(ctx, retryGap); sleepErr != nil {
+			return nil, fmt.Errorf("RFCOMM connect cancelled: %w", sleepErr)
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func openBluetoothRFCOMMOnce(ctx context.Context, mac net.HardwareAddr, channel uint8, timeout time.Duration, onClose func()) (_ iap2Stream, retErr error) {
 	fd, err := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, unix.BTPROTO_RFCOMM)
 	if err != nil {
 		return nil, fmt.Errorf("RFCOMM socket: %w", err)
 	}
-	connected := false
+	owned := false
+	connectAttempted := false
 	defer func() {
-		if !connected {
+		if !owned {
+			_ = unix.Shutdown(fd, unix.SHUT_RDWR)
 			_ = unix.Close(fd)
+			if connectAttempted && onClose != nil && !errors.Is(retErr, unix.EBUSY) {
+				onClose()
+			}
 		}
 	}()
 	if err := unix.SetNonblock(fd, true); err != nil {
@@ -772,42 +884,89 @@ func openBluetoothRFCOMM(mac net.HardwareAddr, channel uint8, timeout time.Durat
 	for i := range peer {
 		peer[i] = mac[5-i]
 	}
+	connectAttempted = true
 	err = unix.Connect(fd, &unix.SockaddrRFCOMM{Addr: peer, Channel: channel})
 	if err != nil && err != unix.EINPROGRESS && err != unix.EALREADY {
 		return nil, fmt.Errorf("RFCOMM connect: %w", err)
+	}
+	if err := pollConnectContext(ctx, fd, timeout); err != nil {
+		return nil, err
+	}
+	socketErr, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+	if err != nil {
+		return nil, fmt.Errorf("RFCOMM connect status: %w", err)
+	}
+	if socketErr != 0 {
+		return nil, fmt.Errorf("RFCOMM connect: %w", unix.Errno(socketErr))
+	}
+	stream, err := newBluetoothSocketStream(fd, onClose)
+	if err != nil {
+		return nil, err
+	}
+	owned = true // The stream now owns the connected socket.
+	return stream, nil
+}
+
+func pollConnectContext(ctx context.Context, fd int, timeout time.Duration) error {
+	var wake [2]int
+	hasCancel := ctx.Done() != nil
+	var done chan struct{}
+	var wg sync.WaitGroup
+	if hasCancel {
+		if err := unix.Pipe2(wake[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+			return fmt.Errorf("RFCOMM connect wake pipe: %w", err)
+		}
+		done = make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				_, _ = unix.Write(wake[1], []byte{1})
+			case <-done:
+			}
+		}()
+		defer func() {
+			close(done)
+			wg.Wait()
+			_ = unix.Close(wake[0])
+			_ = unix.Close(wake[1])
+		}()
 	}
 	deadline := time.Now().Add(timeout)
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, fmt.Errorf("RFCOMM connect timed out after %s", timeout)
+			return fmt.Errorf("RFCOMM connect timed out after %s", timeout)
 		}
 		ms := int(remaining / time.Millisecond)
 		if ms < 1 {
 			ms = 1
 		}
-		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
-		_, err = unix.Poll(fds, ms)
+		var fds []unix.PollFd
+		if hasCancel {
+			fds = []unix.PollFd{
+				{Fd: int32(fd), Events: unix.POLLOUT},
+				{Fd: int32(wake[0]), Events: unix.POLLIN},
+			}
+		} else {
+			fds = []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+		}
+		_, err := unix.Poll(fds, ms)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("RFCOMM connect wait: %w", err)
+			return fmt.Errorf("RFCOMM connect wait: %w", err)
+		}
+		if hasCancel && fds[1].Revents != 0 {
+			return fmt.Errorf("RFCOMM connect cancelled: %w", ctx.Err())
 		}
 		if fds[0].Revents == 0 {
 			continue
 		}
-		socketErr, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
-		if err != nil {
-			return nil, fmt.Errorf("RFCOMM connect status: %w", err)
-		}
-		if socketErr != 0 {
-			return nil, fmt.Errorf("RFCOMM connect: %w", unix.Errno(socketErr))
-		}
-		break
+		return nil
 	}
-	connected = true // The stream now owns the connected socket.
-	return &bluetoothSocketStream{fd: fd}, nil
 }
 
 // openRFCOMM opens the tty created by `rfcomm bind/connect`.

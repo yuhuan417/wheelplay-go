@@ -90,6 +90,8 @@ func (s *Iap2Session) run() {
 				s.csm.IngestFileTransfer(ev.Payload)
 			case EventDead:
 				s.logger("iap2 link dead: " + ev.DeadReason)
+				s.link.Close()
+				return
 			case EventNegotiated:
 				s.logger(fmt.Sprintf("iap2 link negotiated, control payload max %d bytes", s.link.PeerMaxControlPayloadBytes()))
 			}
@@ -142,6 +144,7 @@ func (s *Iap2Session) Link() *LinkEngine { return s.link }
 func (s *Iap2Session) Close() {
 	s.once.Do(func() {
 		close(s.stop)
+		_ = s.stream.Close()
 		s.link.Close()
 	})
 }

@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -758,5 +760,182 @@ func TestStopVideoWithDeadBluetoothReturnsToIdle(t *testing.T) {
 	c.mu.Unlock()
 	if started || bt != nil || phase != PhaseIdle || budget != MaxStartupRetries {
 		t.Fatalf("StopVideo with dead BT: started=%t bt=%v phase=%q budget=%d", started, bt, phase, budget)
+	}
+}
+
+type blockingContextOpener struct {
+	entered       chan int
+	active        atomic.Int32
+	maxConcurrent atomic.Int32
+	calls         atomic.Int32
+}
+
+func (o *blockingContextOpener) Open(address string, timeout time.Duration) (iap2.DuplexStream, error) {
+	return o.OpenContext(context.Background(), address, timeout)
+}
+
+func (o *blockingContextOpener) OpenContext(ctx context.Context, _ string, _ time.Duration) (iap2.DuplexStream, error) {
+	cur := o.active.Add(1)
+	defer o.active.Add(-1)
+	for {
+		prev := o.maxConcurrent.Load()
+		if cur <= prev || o.maxConcurrent.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	n := int(o.calls.Add(1))
+	o.entered <- n
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRequestConnectionCancelsAndSerializesInFlightOpen(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener := &blockingContextOpener{entered: make(chan int, 4)}
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, fakeUplink{},
+		opener, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+
+	if !c.Start() {
+		t.Fatal("Start() failed")
+	}
+	select {
+	case n := <-opener.entered:
+		if n != 1 {
+			t.Fatalf("first open call = %d, want 1", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first RFCOMM open did not start")
+	}
+
+	if msg := c.RequestConnection(); msg != "正在重新连接蓝牙与无线 CarPlay" {
+		t.Fatalf("request message = %q", msg)
+	}
+	select {
+	case n := <-opener.entered:
+		if n != 2 {
+			t.Fatalf("second open call = %d, want 2", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second RFCOMM open did not start after cancelling first")
+	}
+	if max := opener.maxConcurrent.Load(); max != 1 {
+		t.Fatalf("max concurrent RFCOMM opens = %d, want 1", max)
+	}
+}
+
+func TestLongIdlePreparedLinkTriggersFreshReconnect(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 2)
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, repeatBlockingUplink{entered},
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+
+	btSess, err := iap2.OpenSession(&noopDuplex{}, iap2.SessionConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer btSess.Close()
+
+	c.mu.Lock()
+	c.started = true
+	c.generation = 1
+	c.displayRequested = false
+	c.preparedReady = true
+	c.preparedAt = time.Now().Add(-PreparedMaxIdle - time.Minute)
+	c.btSession = btSess
+	c.mu.Unlock()
+
+	if msg := c.RequestConnection(); msg != "正在重新连接蓝牙与无线 CarPlay" {
+		t.Fatalf("request message = %q, want fresh reconnect", msg)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("long-idle prepared link did not trigger fresh bring-up")
+	}
+	if !btSess.Link().IsDead() {
+		t.Fatal("stale prepared Bluetooth session was not closed")
+	}
+	c.mu.Lock()
+	gen := c.generation
+	c.mu.Unlock()
+	if gen != 2 {
+		t.Fatalf("generation = %d, want 2", gen)
+	}
+}
+
+type trackCloseStream struct {
+	noopDuplex
+	closed atomic.Bool
+}
+
+func (s *trackCloseStream) Close() error {
+	s.closed.Store(true)
+	return s.noopDuplex.Close()
+}
+
+type lateReturnOpener struct {
+	firstEntered chan struct{}
+	secondSaw    chan bool
+	firstStream  *trackCloseStream
+	calls        atomic.Int32
+}
+
+func (o *lateReturnOpener) Open(address string, timeout time.Duration) (iap2.DuplexStream, error) {
+	return o.OpenContext(context.Background(), address, timeout)
+}
+
+func (o *lateReturnOpener) OpenContext(ctx context.Context, _ string, _ time.Duration) (iap2.DuplexStream, error) {
+	if o.calls.Add(1) == 1 {
+		close(o.firstEntered)
+		<-ctx.Done()
+		// Simulate a race where Open succeeded right as it was superseded.
+		return o.firstStream, nil
+	}
+	o.secondSaw <- o.firstStream.closed.Load()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestStaleOpenClosesStreamBeforeNextGenerationStarts(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener := &lateReturnOpener{
+		firstEntered: make(chan struct{}),
+		secondSaw:    make(chan bool, 1),
+		firstStream:  &trackCloseStream{},
+	}
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, fakeUplink{},
+		opener, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+
+	if !c.Start() {
+		t.Fatal("Start() failed")
+	}
+	select {
+	case <-opener.firstEntered:
+	case <-time.After(time.Second):
+		t.Fatal("first open did not start")
+	}
+	c.RequestConnection()
+	select {
+	case wasClosed := <-opener.secondSaw:
+		if !wasClosed {
+			t.Fatal("next generation started OpenContext before superseded stream was closed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second open did not start")
 	}
 }

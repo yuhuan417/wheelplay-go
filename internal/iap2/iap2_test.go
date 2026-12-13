@@ -217,6 +217,39 @@ func TestLinkAcknowledgeExactSequencePreventsIdleDeath(t *testing.T) {
 	engineA.mu.Unlock()
 }
 
+func TestSessionClosesTransportOnPeerReset(t *testing.T) {
+	acc, phone := pipePair()
+	session, err := OpenSession(acc, SessionConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	reset := session.Link().buildFrame(controlReset, 0, 1, 0, nil)
+	if err := phone.Send(append(append([]byte{}, IAP2Marker...), reset...)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		acc.mu.Lock()
+		closed := acc.closed
+		acc.mu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	acc.mu.Lock()
+	closed := acc.closed
+	acc.mu.Unlock()
+	if !closed {
+		t.Fatal("Iap2Session did not close underlying transport when link entered EventDead")
+	}
+	if err := session.Link().DeadError(); err == nil || err.Error() != "iap2: link reset by peer" {
+		t.Fatalf("DeadError() = %v, want link reset by peer", err)
+	}
+}
+
 // TestDuplicateSynAfterNegotiationIsIgnored pins the fix for the SYN storm:
 // once negotiated, a retransmitted SYN must not be answered with another SYN,
 // or both peers bounce SYNs forever and the data channel starves.
