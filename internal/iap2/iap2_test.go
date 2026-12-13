@@ -146,6 +146,77 @@ func TestLinkHandshakeBothDirections(t *testing.T) {
 	}
 }
 
+func TestLinkAcknowledgeExactSequencePreventsIdleDeath(t *testing.T) {
+	a, b := pipePair()
+	cfgA, cfgB := WirelessLinkConfig(), WirelessLinkConfig()
+	cfgB.InitiateNegotiation = true
+	engineA := NewLinkEngine(cfgA, a)
+	engineB := NewLinkEngine(cfgB, b)
+	if err := engineA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := engineB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !(engineA.Negotiated() && engineB.Negotiated()) {
+		pumpEngine(engineA, a)
+		pumpEngine(engineB, b)
+		engineA.AdvanceTime(time.Now())
+		engineB.AdvanceTime(time.Now())
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !engineA.Negotiated() || !engineB.Negotiated() {
+		t.Fatal("handshake failed")
+	}
+
+	if err := engineA.Send([]byte("last-packet")); err != nil {
+		t.Fatal(err)
+	}
+	// Deliver packet to B (which sends inclusive ACK with ack == seq) and pump ACK back to A.
+	pumpEngine(engineB, b)
+	pumpEngine(engineA, a)
+
+	engineA.mu.Lock()
+	unacked := len(engineA.unacked)
+	engineA.mu.Unlock()
+	if unacked != 0 {
+		t.Fatalf("last packet remained unacked after peer inclusive ACK: unacked=%d", unacked)
+	}
+
+	// Simulate an idle period well beyond RetransmissionTimeoutMillis * MaxRetransmissions.
+	base := time.Now()
+	for i := 1; i <= 10; i++ {
+		engineA.AdvanceTime(base.Add(time.Duration(i*5) * time.Second))
+	}
+	if engineA.IsDead() {
+		t.Fatalf("idle acknowledged link died: %v", engineA.DeadError())
+	}
+	if extra, err := b.Recv(8192, 20*time.Millisecond); err != nil || len(extra) != 0 {
+		t.Fatalf("unexpected retransmission during idle: len=%d err=%v", len(extra), err)
+	}
+
+	// Verify wrap-around and non-acknowledgement of a preceding ACK.
+	engineA.mu.Lock()
+	engineA.unacked = []*pendingPacket{{sequence: 255}, {sequence: 0}}
+	engineA.acknowledgeLocked(254)
+	if len(engineA.unacked) != 2 {
+		engineA.mu.Unlock()
+		t.Fatalf("preceding ack 254 must not clear 255/0: len=%d", len(engineA.unacked))
+	}
+	engineA.acknowledgeLocked(255)
+	if len(engineA.unacked) != 1 || engineA.unacked[0].sequence != 0 {
+		engineA.mu.Unlock()
+		t.Fatalf("inclusive ack 255 must clear only 255: %+v", engineA.unacked)
+	}
+	engineA.acknowledgeLocked(0)
+	if len(engineA.unacked) != 0 {
+		engineA.mu.Unlock()
+		t.Fatalf("inclusive ack 0 must clear 0: len=%d", len(engineA.unacked))
+	}
+	engineA.mu.Unlock()
+}
+
 // TestDuplicateSynAfterNegotiationIsIgnored pins the fix for the SYN storm:
 // once negotiated, a retransmitted SYN must not be answered with another SYN,
 // or both peers bounce SYNs forever and the data channel starves.

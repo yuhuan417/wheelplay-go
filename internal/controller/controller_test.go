@@ -545,3 +545,218 @@ func TestCarPlayPeerSinkReceivesAuthenticatedPeerIP(t *testing.T) {
 		t.Fatalf("observed peers = %v, want [192.168.50.88]", observed)
 	}
 }
+
+type failingOpener struct {
+	mu    sync.Mutex
+	calls int
+	done  chan struct{}
+}
+
+func (f *failingOpener) Open(string, time.Duration) (iap2.DuplexStream, error) {
+	f.mu.Lock()
+	f.calls++
+	calls := f.calls
+	f.mu.Unlock()
+	if calls == 1 && f.done != nil {
+		close(f.done)
+	}
+	return nil, net.ErrClosed
+}
+
+func (f *failingOpener) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+type noopDuplex struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (n *noopDuplex) Send([]byte) error { return nil }
+func (n *noopDuplex) Recv(int, time.Duration) ([]byte, error) {
+	n.mu.Lock()
+	closed := n.closed
+	n.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	time.Sleep(10 * time.Millisecond)
+	return nil, nil
+}
+func (n *noopDuplex) Close() error {
+	n.mu.Lock()
+	n.closed = true
+	n.mu.Unlock()
+	return nil
+}
+
+func TestIdlePreconnectDisconnectReturnsToIdleWithoutBurningBudget(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener := &failingOpener{done: make(chan struct{})}
+	statuses := make(chan Status, 16)
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, fakeUplink{},
+		opener, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, session, NewSink(session),
+		func(s Status) { statuses <- s }, nil)
+	defer c.Close()
+
+	if !c.PrepareConnection() {
+		t.Fatal("PrepareConnection did not start")
+	}
+	select {
+	case <-opener.done:
+	case <-time.After(time.Second):
+		t.Fatal("opener was not called")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		idle := !c.started && c.phase == PhaseIdle
+		budget := c.recoveryBudget
+		c.mu.Unlock()
+		if idle {
+			if budget != MaxStartupRetries {
+				t.Fatalf("idle preconnect burned recoveryBudget: got %d, want %d", budget, MaxStartupRetries)
+			}
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.mu.Lock()
+	phase, started := c.phase, c.started
+	c.mu.Unlock()
+	if started || phase != PhaseIdle {
+		t.Fatalf("idle disconnect state: started=%t phase=%q, want started=false phase=%q", started, phase, PhaseIdle)
+	}
+	// Must not hammer Bluetooth in a retry loop while idle.
+	time.Sleep(50 * time.Millisecond)
+	if got := opener.count(); got != 1 {
+		t.Fatalf("opener calls while idle = %d, want 1", got)
+	}
+}
+
+func TestRequestConnectionResetsRecoveryBudgetWhenStopped(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uplink := repeatBlockingUplink{entered: make(chan struct{}, 2)}
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, uplink,
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+
+	c.mu.Lock()
+	c.started = false
+	c.generation = 6
+	c.recoveryBudget = 0
+	c.mu.Unlock()
+
+	if msg := c.RequestConnection(); msg != "正在启动蓝牙与无线 CarPlay 连接" {
+		t.Fatalf("request message = %q", msg)
+	}
+	select {
+	case <-uplink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("RequestConnection did not start bring-up")
+	}
+	c.mu.Lock()
+	budget, generation := c.recoveryBudget, c.generation
+	c.mu.Unlock()
+	if budget != MaxStartupRetries {
+		t.Fatalf("recoveryBudget = %d, want %d", budget, MaxStartupRetries)
+	}
+	if generation != 7 {
+		t.Fatalf("generation = %d, want 7", generation)
+	}
+}
+
+func TestReusedPreparedLinkRecoversWhenStartDoesNotTriggerTCP(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 2)
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, repeatBlockingUplink{entered},
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+	c.preparedStartTimeout = 30 * time.Millisecond
+
+	btSess, err := iap2.OpenSession(&noopDuplex{}, iap2.SessionConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer btSess.Close()
+
+	c.mu.Lock()
+	c.started = true
+	c.generation = 1
+	c.displayRequested = false
+	c.preparedReady = true
+	c.btSession = btSess
+	c.recoveryBudget = 0 // must be refreshed on user request
+	c.mu.Unlock()
+
+	if msg := c.RequestConnection(); msg != "正在通过已有蓝牙连接启动 CarPlay 画面" {
+		t.Fatalf("request message = %q", msg)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("stale prepared Bluetooth session did not fall back to fresh reconnect")
+	}
+	c.mu.Lock()
+	generation, reused, prepared := c.generation, c.reusedStart, c.preparedReady
+	c.mu.Unlock()
+	if generation != 2 || reused || prepared {
+		t.Fatalf("post-recovery state: gen=%d reused=%t prepared=%t, want gen=2 reused=false prepared=false",
+			generation, reused, prepared)
+	}
+	if !btSess.Link().IsDead() {
+		t.Fatal("stale Bluetooth session was not closed during recovery")
+	}
+}
+
+func TestStopVideoWithDeadBluetoothReturnsToIdle(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil,
+		session, NewSink(session), nil, nil)
+	defer c.Close()
+
+	btSess, err := iap2.OpenSession(&noopDuplex{}, iap2.SessionConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	btSess.Close()
+
+	c.mu.Lock()
+	c.started = true
+	c.displayRequested = true
+	c.btSession = btSess
+	c.recoveryBudget = 0
+	c.mu.Unlock()
+	session.SetStreaming(true)
+
+	c.StopVideo()
+
+	c.mu.Lock()
+	started, bt, phase, budget := c.started, c.btSession, c.phase, c.recoveryBudget
+	c.mu.Unlock()
+	if started || bt != nil || phase != PhaseIdle || budget != MaxStartupRetries {
+		t.Fatalf("StopVideo with dead BT: started=%t bt=%v phase=%q budget=%d", started, bt, phase, budget)
+	}
+}

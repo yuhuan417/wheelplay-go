@@ -47,7 +47,13 @@ func TestErrorRecord(t *testing.T) {
 	if got := ErrorRecord("codec configured"); got != nil {
 		t.Fatalf("routine record = %q", got)
 	}
-	if got := string(ErrorRecord("browser video decoder failed")); got != "browser video decoder failed" {
-		t.Fatalf("error record = %q", got)
+	for _, msg := range []string{
+		"browser video decoder failed",
+		"iap2 link dead: iap2: no ack for sequence 108",
+		"iap2 transport ended: RFCOMM peer closed",
+	} {
+		if got := string(ErrorRecord(msg)); got != msg {
+			t.Fatalf("error record(%q) = %q, want %q", msg, got, msg)
+		}
 	}
 }

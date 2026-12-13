@@ -10,6 +10,7 @@ import (
 var errorMarkers = []string{
 	"fatal", "error:", " error ", "error=", "failed", "failure", "timed out", "timeout",
 	"refused", "rejected", "unsupported", "invalid", "resource busy", "reset by peer",
+	"peer closed", "no ack", "link dead",
 	"address already in use", "not configured", "not ready", "unavailable", "must differ",
 	"must be between", "data dir:", "identity:", "http listen:", "失败", "错误",
 	"超时", "拒绝", "不可用",

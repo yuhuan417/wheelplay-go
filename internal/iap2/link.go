@@ -532,8 +532,8 @@ func (e *LinkEngine) consumeFrameLocked() (int, bool, error) {
 		e.sendAckLocked()
 	}
 	if control&controlExtendedAck != 0 {
-		// Missing-list: retransmit everything not acknowledged.
-		e.acknowledgeLocked(e.peerSeq)
+		// Missing-list: acknowledge packets up to the peer's cumulative ack.
+		e.acknowledgeLocked(ack)
 	}
 	if control&controlAck != 0 {
 		e.acknowledgeLocked(ack)
@@ -582,11 +582,12 @@ func (e *LinkEngine) sendAckLocked() {
 }
 
 // acknowledgeLocked drops unacked packets covered by the peer ack.
+// In iAP2 the ack field is inclusive of the last in-order sequence received.
 func (e *LinkEngine) acknowledgeLocked(ack byte) {
 	kept := e.unacked[:0]
 	for _, p := range e.unacked {
 		distance := byte(ack - p.sequence)
-		if distance <= 128 && distance != 0 {
+		if distance <= 128 {
 			continue // acknowledged
 		}
 		kept = append(kept, p)
