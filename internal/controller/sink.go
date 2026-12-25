@@ -63,6 +63,9 @@ func (s *Sink) OnVideoFrame(streamType int, frame *airplay.ScreenFrame) {
 // OnScreenStreamActive tracks the screen stream state.
 func (s *Sink) OnScreenStreamActive(streamType int, active bool) {
 	s.session.SetVideoActive(active)
+	if !active {
+		s.session.Video().Stop(byte(streamType))
+	}
 }
 
 // validAvcC checks whether the codec data parses as avcC (vs hvcC).

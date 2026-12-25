@@ -115,9 +115,11 @@ $EDITOR /var/lib/wheelplay/config.json
 
 ### systemd
 
-WheelPlay 的程序日志只保留核心错误；systemd journal 的历史上限由
+WheelPlay 的 systemd journal 仅保留核心错误，历史上限由
 [`journald-wheelplay.conf`](journald-wheelplay.conf) 限制为 64 MiB（运行时 16 MiB），
-并保留最近 7 天。
+不设置 `MaxRetentionSec`（避免无 RTC 板子开机跳时后清理掉前几次启动日志）。
+低频 CarPlay 会话生命周期事件另行 fsync 写入 `/var/lib/wheelplay/session.log`
+（满 512 KiB 自动轮转至 `session.log.1`）。
 
 ```bash
 install -D -m 644 journald-wheelplay.conf /etc/systemd/journald.conf.d/20-wheelplay-limits.conf

@@ -697,7 +697,8 @@ if (typeof document !== 'undefined') {
         }
       } else {
         $('phone-connect').disabled = false;
-        $('phone-connect-message').textContent = '浏览器连接已恢复；CarPlay 连接请求未重复发送。';
+        $('phone-connect-message').textContent = '浏览器连接已恢复，正在确认 CarPlay 连接状态…';
+        send({ type: 'phone-connect', mode: 'ensure' });
       }
       clearInterval(heartbeat);
       heartbeat = setInterval(() => {
@@ -814,13 +815,15 @@ if (typeof document !== 'undefined') {
     stopped = false; attempts = 0; phoneConnectionRequested = false; connect();
   }
   $('phone-connect').addEventListener('click', () => {
-    if (!socket || socket.readyState !== WebSocket.OPEN || !send({ type: 'phone-connect' })) {
+    webCodecsRequested = false;
+    webCodecsError = null;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !send({ type: 'phone-connect', mode: 'force' })) {
       $('phone-connect-message').textContent = '浏览器连接已中断，请重新连接后再试。';
       return;
     }
     phoneConnectionRequested = true;
     $('phone-connect').disabled = true;
-    $('phone-connect-message').textContent = '正在主动请求连接蓝牙与 CarPlay…';
+    $('phone-connect-message').textContent = '正在强制重新连接蓝牙与 CarPlay…';
   });
   $('disconnect').addEventListener('click', () => disconnect());
   // A separate layer prevents Android Chrome's native video gestures cancelling drags.

@@ -222,6 +222,7 @@ func (s *Server) registerViewer(client *browserClient) {
 	s.mu.Lock()
 	if s.viewer != nil || !session.Touch().Claim(client) {
 		s.mu.Unlock()
+		log.Printf("browser websocket busy remote=%s", client.remote)
 		// Send busy then close.
 		busy, _ := json.Marshal(map[string]any{
 			"type":    "busy",
@@ -235,6 +236,7 @@ func (s *Server) registerViewer(client *browserClient) {
 	}
 	s.viewer = client
 	s.mu.Unlock()
+	log.Printf("browser websocket connected remote=%s secure=%t", client.remote, s.secure)
 
 	client.sender = NewStreamSender(
 		// onVideoBacklog: force keyframe request once.
@@ -339,9 +341,15 @@ func (c *browserClient) handleText(data []byte) bool {
 		status, _ := json.Marshal(session.StatusPayload(c.server.secure, sender))
 		sender.Control(CtrlStatus, status, false)
 	case "phone-connect":
+		mode, _ := msg["mode"].(string)
+		if mode != "ensure" && mode != "force" {
+			mode = ""
+		}
+		result := session.RequestPhoneConnectionWithMode(mode)
+		log.Printf("browser phone-connect remote=%s mode=%q result=%q", c.remote, mode, result)
 		reply, _ := json.Marshal(map[string]any{
 			"type":    "phone-connect-result",
-			"message": session.RequestPhoneConnection(),
+			"message": result,
 		})
 		sender.Control(CtrlPhoneConnect, reply, false)
 	case "viewport":
@@ -360,12 +368,14 @@ func (c *browserClient) handleText(data []byte) bool {
 			sender.Control(CtrlOther, errMsg, false)
 			return true
 		}
-		sender.WebCodecs().markAttempted()
 		if config := session.Video().Config(); config != nil {
 			if !session.Video().Attach(c, config) {
 				log.Printf("browser video attach failed remote=%s", c.remote)
 				return true
 			}
+			sender.WebCodecs().markAttempted()
+			log.Printf("browser webcodecs-start remote=%s attached=true codec=%d size=%dx%d",
+				c.remote, config.Codec, config.Width, config.Height)
 			c.OnConfig(config)
 			session.Video().RequestKeyframe(true)
 		} else {
@@ -375,6 +385,7 @@ func (c *browserClient) handleText(data []byte) bool {
 		}
 	case "webcodecs-ready":
 		sender.WebCodecs().setActive(true)
+		log.Printf("browser webcodecs-ready remote=%s", c.remote)
 	case "webcodecs-keyframe":
 		session.Video().RequestKeyframe(true)
 	case "webcodecs-fallback":
@@ -527,6 +538,7 @@ func (c *browserClient) OnStopped(streamType byte) {
 	if c.sender == nil {
 		return
 	}
+	c.sender.WebCodecs().reset()
 	c.sender.ControlJSON(map[string]any{"type": "webcodecs-stop", "streamType": streamType})
 }
 

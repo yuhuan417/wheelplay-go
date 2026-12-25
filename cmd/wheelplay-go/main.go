@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -61,6 +62,15 @@ func main() {
 	logf := func(msg string) { log.Println(msg) }
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatalf("data dir: %v", err)
+	}
+	var sessionLog *corelog.SessionLog
+	if sl, err := corelog.OpenSessionLog(*dataDir+"/session.log", 512*1024); err != nil {
+		logger("session log unavailable: %s", err.Error())
+	} else {
+		sessionLog = sl
+		defer sessionLog.Close()
+		// Keep stderr first so core errors reach journald even if disk writes fail.
+		log.SetOutput(io.MultiWriter(corelog.Writer{Destination: os.Stderr}, sessionLog))
 	}
 	var videoLogFile *os.File
 	videoLog, err := os.OpenFile(*dataDir+"/video-negotiation.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -442,6 +452,17 @@ type appHooks struct {
 // RequestPhoneConnection starts the CarPlay bring-up.
 func (h *appHooks) RequestPhoneConnection() string {
 	return h.ctrl.RequestConnection()
+}
+
+// EnsurePhoneConnection starts or promotes an idle CarPlay bring-up without
+// disrupting a connection attempt already in flight.
+func (h *appHooks) EnsurePhoneConnection() string {
+	return h.ctrl.EnsureConnection()
+}
+
+// ForcePhoneReconnect tears down any existing session and starts fresh.
+func (h *appHooks) ForcePhoneReconnect() string {
+	return h.ctrl.ForceReconnect()
 }
 
 // SendTouch delegates to the controller queue.

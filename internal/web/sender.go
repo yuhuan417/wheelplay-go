@@ -235,6 +235,7 @@ func (w *webCodecsState) fail(reason string) {
 func (w *webCodecsState) reset() {
 	w.mu.Lock()
 	w.failed = false
+	w.active = false
 	w.err = ""
 	w.attempted = false
 	w.mu.Unlock()
@@ -248,16 +249,38 @@ func (w *webCodecsState) addFrame() {
 
 // Accessors used by the status payload.
 
-func (s *StreamSender) configAttempted() bool { return s.wcState.attempted }
-func (s *StreamSender) webCodecsActive() bool { return s.wcState.active }
-func (s *StreamSender) webCodecsFailed() bool { return s.wcState.failed }
+func (s *StreamSender) configAttempted() bool {
+	s.wcState.mu.Lock()
+	defer s.wcState.mu.Unlock()
+	return s.wcState.attempted
+}
+
+func (s *StreamSender) webCodecsActive() bool {
+	s.wcState.mu.Lock()
+	defer s.wcState.mu.Unlock()
+	return s.wcState.active
+}
+
+func (s *StreamSender) webCodecsFailed() bool {
+	s.wcState.mu.Lock()
+	defer s.wcState.mu.Unlock()
+	return s.wcState.failed
+}
+
 func (s *StreamSender) webCodecsError() any {
+	s.wcState.mu.Lock()
+	defer s.wcState.mu.Unlock()
 	if s.wcState.err == "" {
 		return nil
 	}
 	return s.wcState.err
 }
-func (s *StreamSender) framesSubmitted() int64 { return s.wcState.frames }
+
+func (s *StreamSender) framesSubmitted() int64 {
+	s.wcState.mu.Lock()
+	defer s.wcState.mu.Unlock()
+	return s.wcState.frames
+}
 
 // WebCodecs exposes the mutable viewer state.
 func (s *StreamSender) WebCodecs() *webCodecsState { return s.wcState }

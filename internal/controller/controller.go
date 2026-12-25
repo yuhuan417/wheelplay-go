@@ -154,6 +154,7 @@ type Controller struct {
 	stopCh                chan struct{}
 	touchQueue            *TouchDispatchQueue
 	activeSession         *airplay.Session
+	tcpSessions           map[*airplay.Session]struct{}
 }
 
 // bridgeTransport adapts the AirPlay tunnel bridge to an iAP2 duplex stream.
@@ -427,6 +428,92 @@ func (c *Controller) RequestConnection() string {
 	return "正在重新连接蓝牙与无线 CarPlay"
 }
 
+// EnsureConnection starts bring-up when idle or promotes a prepared link,
+// without disrupting an active AirPlay session or an in-flight connect.
+func (c *Controller) EnsureConnection() string {
+	c.displayMu.Lock()
+	defer c.displayMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return "连接控制器已关闭，请检查设备服务"
+	}
+	if c.started && !c.displayRequested {
+		btAlive := btSessionAlive(c.btSession)
+		preparedFresh := !c.preparedReady || c.preparedAt.IsZero() || time.Since(c.preparedAt) < c.getPreparedMaxIdle()
+		if preparedFresh && ((c.wirelessBringupActive && (c.btSession == nil || btAlive)) || btAlive) {
+			c.displayRequested = true
+			c.displayRevision++
+			c.recoveryBudget = MaxStartupRetries
+			generation := c.generation
+			prepared := c.preparedReady
+			if prepared {
+				c.reusedStart = true
+			}
+			c.mu.Unlock()
+			if prepared {
+				c.armStartWatchdog(generation, c.getPreparedStartTimeout(), "Prepared Bluetooth session did not start CarPlay")
+			}
+			return "正在通过已有蓝牙连接启动 CarPlay 画面"
+		}
+	}
+	if c.activeSession != nil && !c.activeSession.IsClosed() {
+		c.displayRequested = true
+		c.mu.Unlock()
+		if c.session != nil && c.session.Video().Active() {
+			c.RequestKeyframe()
+		}
+		return "CarPlay 已连接，等待画面或继续使用当前会话"
+	}
+	stalePrepared := c.started && !c.displayRequested
+	if !c.started || stalePrepared {
+		if c.generation == 0 {
+			c.generation = 1
+		} else {
+			c.generation++
+		}
+		generation := c.generation
+		c.started = true
+		c.displayRequested = true
+		c.recoveryBudget = MaxStartupRetries
+		cleanup := c.detachStackLocked()
+		c.mu.Unlock()
+		cleanup()
+		go c.runWireless(generation)
+		return "正在启动蓝牙与无线 CarPlay 连接"
+	}
+	c.mu.Unlock()
+	return "CarPlay 正在连接中，请稍候"
+}
+
+// ForceReconnect unconditionally tears down any active or half-open CarPlay
+// session and restarts Bluetooth and wireless bring-up from scratch.
+func (c *Controller) ForceReconnect() string {
+	c.displayMu.Lock()
+	defer c.displayMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return "连接控制器已关闭，请检查设备服务"
+	}
+	c.generation++
+	generation := c.generation
+	c.started = true
+	c.displayRequested = true
+	c.recoveryBudget = MaxStartupRetries
+	cleanup := c.detachStackLocked()
+	c.mu.Unlock()
+	c.logger("browser forced wireless CarPlay reconnect")
+	if c.session != nil {
+		c.session.SetStreaming(false)
+		c.session.SetVideoActive(false)
+		c.session.Video().Stop(airplay.StreamScreenMain)
+	}
+	cleanup()
+	go c.runWireless(generation)
+	return "正在强制重新连接蓝牙与无线 CarPlay"
+}
+
 func (c *Controller) stale(generation uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -585,11 +672,16 @@ func (c *Controller) runWireless(generation uint64) {
 		},
 		OnReady: func() {
 			c.mu.Lock()
+			shouldArm := false
 			if !c.closed && c.generation == generation {
 				c.preparedReady = true
 				c.preparedAt = time.Now()
+				shouldArm = c.displayRequested
 			}
 			c.mu.Unlock()
+			if shouldArm {
+				c.armStartWatchdog(generation, c.getFirstTCPTimeout(), "iPhone did not offer CarPlay availability (0x4300)")
+			}
 		},
 		OnProgress: func(message string) { c.logger("iap2 bluetooth: " + message) },
 	})
@@ -709,6 +801,12 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 			s.Close()
 			return
 		}
+		if s != nil {
+			if c.tcpSessions == nil {
+				c.tcpSessions = make(map[*airplay.Session]struct{})
+			}
+			c.tcpSessions[s] = struct{}{}
+		}
 		c.firstTCPGeneration = generation
 		c.firstTCPAt = time.Now()
 		if c.firstTCPTimer != nil {
@@ -755,15 +853,46 @@ func (c *Controller) sessionListener(generation uint64) airplay.SessionListener 
 		})
 	}
 	adapter.OnSessionEndedFn = func(s *airplay.Session) {
+		var (
+			sameGen       bool
+			wasActive     bool
+			shouldRecover bool
+			recoverReason string
+		)
 		c.mu.Lock()
-		if c.activeSession == s {
+		sameGen = !c.closed && c.generation == generation
+		if s != nil {
+			delete(c.tcpSessions, s)
+		}
+		wasActive = s != nil && c.activeSession == s
+		if wasActive {
 			c.activeSession = nil
+		}
+		noSessionsLeft := len(c.tcpSessions) == 0 && c.activeSession == nil
+		if sameGen && noSessionsLeft {
 			if c.firstTCPGeneration == generation {
 				c.firstTCPGeneration = 0
 				c.firstTCPAt = time.Time{}
 			}
+			if c.started && c.displayRequested {
+				shouldRecover = true
+				if wasActive {
+					recoverReason = "AirPlay session ended"
+				} else {
+					recoverReason = "AirPlay TCP closed before CarPlay session became active"
+				}
+			}
 		}
 		c.mu.Unlock()
+		if wasActive && sameGen && c.session != nil {
+			c.session.SetStreaming(false)
+			c.session.SetVideoActive(false)
+			c.session.Video().Stop(airplay.StreamScreenMain)
+		}
+		if shouldRecover {
+			c.logger("airplay session ended; recovering: " + recoverReason)
+			go c.recover(generation, recoverReason)
+		}
 	}
 	adapter.OnVideoFrameFn = func(s *airplay.Session) {
 		c.frameRendered.Store(true)
@@ -1028,12 +1157,15 @@ func (c *Controller) fail(generation uint64, message string, retryable bool) {
 // (never touching system Bluetooth PAN / bnep0).
 func (c *Controller) detachStackLocked() func() {
 	listener := c.airplayLn
+	active := c.activeSession
 	bt := c.btSession
 	stream := c.btStream
 	cancelOpen := c.cancelOpen
 	tunnel := c.tunnelSession
 	timer := c.firstTCPTimer
 	c.airplayLn = nil
+	c.activeSession = nil
+	c.tcpSessions = nil
 	c.btSession = nil
 	c.btStream = nil
 	c.cancelOpen = nil
@@ -1048,6 +1180,7 @@ func (c *Controller) detachStackLocked() func() {
 	c.handoffRequested = false
 	c.activeReported = false
 	c.fallbackReported = false
+	c.frameRendered.Store(false)
 	return func() {
 		if timer != nil {
 			timer.Stop()
@@ -1058,6 +1191,9 @@ func (c *Controller) detachStackLocked() func() {
 		c.touchQueue.Reset()
 		if listener != nil {
 			listener.Close()
+		}
+		if active != nil {
+			active.Close()
 		}
 		// Close the raw RFCOMM stream before bt.Close() so any Send() holding
 		// LinkEngine's mutex wakes from Poll immediately.
@@ -1168,11 +1304,13 @@ func (c *Controller) StopVideo() {
 	c.displayRequested = false
 	listener, active, tunnel, timer := c.airplayLn, c.activeSession, c.tunnelSession, c.firstTCPTimer
 	c.airplayLn, c.activeSession, c.tunnelSession, c.firstTCPTimer = nil, nil, nil, nil
+	c.tcpSessions = nil
 	c.firstTCPGeneration = 0
 	c.firstTCPAt = time.Time{}
 	c.tunnelReady, c.handoffRequested = false, false
 	c.activeReported, c.fallbackReported = false, false
 	c.reusedStart = false
+	c.frameRendered.Store(false)
 	btDead := c.btSession == nil || (c.btSession.Link() != nil && c.btSession.Link().IsDead())
 	var deadBT *iap2.Iap2Session
 	var deadStream iap2.DuplexStream

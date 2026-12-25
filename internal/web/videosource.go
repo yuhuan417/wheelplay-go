@@ -242,13 +242,19 @@ func (s *VideoSource) RequestKeyframe(force bool) {
 	}
 }
 
-// Stop clears the current configuration (stream teardown).
+// Stop clears the current configuration and detaches any active consumer.
 func (s *VideoSource) Stop(streamType byte) {
 	s.mu.Lock()
 	config := s.config
 	s.config = nil
 	s.keyframe = nil
 	consumer := s.consumer
+	if s.consumer != nil {
+		s.consumer = nil
+		if s.consumersActive > 0 {
+			s.consumersActive--
+		}
+	}
 	s.mu.Unlock()
 	if config != nil && consumer != nil {
 		consumer.OnStopped(streamType)

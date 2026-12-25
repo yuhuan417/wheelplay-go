@@ -23,6 +23,14 @@ type SessionHooks interface {
 	RequestKeyframe()
 }
 
+// PhoneConnectionModeHooks is an optional SessionHooks extension supporting
+// non-disruptive reconnect checks ("ensure") and user-triggered hard resets
+// ("force").
+type PhoneConnectionModeHooks interface {
+	EnsurePhoneConnection() string
+	ForcePhoneReconnect() string
+}
+
 // OfflinePolicy values (BrowserOfflinePolicy).
 const (
 	OfflineKeep      = 0
@@ -291,17 +299,36 @@ func (s *Session) TLSError() string {
 
 // RequestPhoneConnection applies the 3 s rate limit and delegates.
 func (s *Session) RequestPhoneConnection() string {
+	return s.RequestPhoneConnectionWithMode("")
+}
+
+// RequestPhoneConnectionWithMode dispatches phone-connect according to mode:
+// "ensure" (passive WebSocket reconnect), "force" (explicit hard reset), or ""
+// (legacy default).
+func (s *Session) RequestPhoneConnectionWithMode(mode string) string {
 	hooks := s.hooksSnapshot()
 	if hooks == nil {
 		return "无法启动连接，请在 Android 上检查连接设置"
 	}
+	limit := 3 * time.Second
+	if mode == "ensure" {
+		limit = time.Second
+	}
 	s.mu.Lock()
-	if time.Since(s.phoneConnectAt) < 3*time.Second {
+	if time.Since(s.phoneConnectAt) < limit {
 		s.mu.Unlock()
 		return "连接请求已提交，请稍候"
 	}
 	s.phoneConnectAt = time.Now()
 	s.mu.Unlock()
+	if mh, ok := hooks.(PhoneConnectionModeHooks); ok {
+		switch mode {
+		case "ensure":
+			return mh.EnsurePhoneConnection()
+		case "force":
+			return mh.ForcePhoneReconnect()
+		}
+	}
 	return hooks.RequestPhoneConnection()
 }
 

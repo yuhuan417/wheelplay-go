@@ -438,3 +438,106 @@ func TestDisplaySizeLimits(t *testing.T) {
 		t.Fatal("normal size accepted")
 	}
 }
+
+func TestWebCodecsStartFailureDoesNotLockOutFutureStart(t *testing.T) {
+	session := NewSession(nil, 1280, 720)
+	defer session.Close()
+	server := NewServer(session, true)
+	sender := NewStreamSender(nil, nil, nil)
+	defer sender.Close()
+	client := &browserClient{server: server, sender: sender, remote: "test"}
+
+	if !client.handleText([]byte(`{"type":"webcodecs-start"}`)) {
+		t.Fatal("webcodecs-start without config disconnected viewer")
+	}
+	avcC := []byte{0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x28, 0x01, 0x00, 0x02, 0x68, 0xCE}
+	if !session.Video().Configure(airplayStreamType, 1, avcC) {
+		t.Fatal("valid H.264 config rejected")
+	}
+	status := session.StatusPayload(true, sender)
+	if status["webCodecsAvailable"] != true {
+		t.Fatalf("webCodecsAvailable after failed start = %v, want true", status["webCodecsAvailable"])
+	}
+	if !client.handleText([]byte(`{"type":"webcodecs-start"}`)) {
+		t.Fatal("second webcodecs-start disconnected viewer")
+	}
+	status = session.StatusPayload(true, sender)
+	if status["webCodecsAvailable"] != false || !session.Video().ConsumersActive() {
+		t.Fatalf("after successful attach: available=%v active=%v", status["webCodecsAvailable"], session.Video().ConsumersActive())
+	}
+}
+
+func TestWebCodecsStopResetsAttemptedStateForNextConfig(t *testing.T) {
+	session := NewSession(nil, 1280, 720)
+	defer session.Close()
+	server := NewServer(session, true)
+	sender := NewStreamSender(nil, nil, nil)
+	defer sender.Close()
+	client := &browserClient{server: server, sender: sender, remote: "test"}
+
+	avcC := []byte{0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x28, 0x01, 0x00, 0x02, 0x68, 0xCE}
+	if !session.Video().Configure(airplayStreamType, 1, avcC) {
+		t.Fatal("valid H.264 config rejected")
+	}
+	if !client.handleText([]byte(`{"type":"webcodecs-start"}`)) {
+		t.Fatal("webcodecs-start failed")
+	}
+	if !sender.configAttempted() || !session.Video().ConsumersActive() {
+		t.Fatalf("expected attached consumer: attempted=%v active=%v", sender.configAttempted(), session.Video().ConsumersActive())
+	}
+
+	session.Video().Stop(airplayStreamType)
+	if sender.configAttempted() || session.Video().ConsumersActive() {
+		t.Fatalf("Stop did not reset consumer/attempted state: attempted=%v active=%v",
+			sender.configAttempted(), session.Video().ConsumersActive())
+	}
+	if !session.Video().Configure(airplayStreamType, 1, avcC) {
+		t.Fatal("reconfigure rejected")
+	}
+	status := session.StatusPayload(true, sender)
+	if status["webCodecsAvailable"] != true {
+		t.Fatalf("webCodecsAvailable after Stop+Configure = %v, want true", status["webCodecsAvailable"])
+	}
+}
+
+type modeRecordingHooks struct {
+	testSessionHooks
+	ensures int
+	forces  int
+}
+
+func (h *modeRecordingHooks) EnsurePhoneConnection() string {
+	h.ensures++
+	return "ensured"
+}
+
+func (h *modeRecordingHooks) ForcePhoneReconnect() string {
+	h.forces++
+	return "forced"
+}
+
+func TestPhoneConnectModesRouteToOptionalHooks(t *testing.T) {
+	session := NewSession(nil, 1280, 720)
+	defer session.Close()
+	hooks := &modeRecordingHooks{}
+	session.SetHooks(hooks)
+
+	if got := session.RequestPhoneConnectionWithMode(""); got != "started" {
+		t.Fatalf("default mode = %q, want started", got)
+	}
+	session.mu.Lock()
+	session.phoneConnectAt = time.Time{}
+	session.mu.Unlock()
+	if got := session.RequestPhoneConnectionWithMode("ensure"); got != "ensured" {
+		t.Fatalf("ensure mode = %q, want ensured", got)
+	}
+	session.mu.Lock()
+	session.phoneConnectAt = time.Time{}
+	session.mu.Unlock()
+	if got := session.RequestPhoneConnectionWithMode("force"); got != "forced" {
+		t.Fatalf("force mode = %q, want forced", got)
+	}
+	if hooks.connections != 1 || hooks.ensures != 1 || hooks.forces != 1 {
+		t.Fatalf("counts: default=%d ensure=%d force=%d", hooks.connections, hooks.ensures, hooks.forces)
+	}
+}

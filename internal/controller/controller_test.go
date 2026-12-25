@@ -536,11 +536,11 @@ func TestCarPlayPeerSinkReceivesAuthenticatedPeerIP(t *testing.T) {
 		observed = append(observed, ip.String())
 	}
 
+	listener := ctrl.sessionListener(1).(*airplay.ListenerAdapter)
 	airSess := airplay.NewSession(
 		stubPeerConn{remote: &net.TCPAddr{IP: net.ParseIP("192.168.50.88"), Port: 54321}},
-		&cfg, identity, airplay.NewPairingStore(), nil, nil, nil, nil,
+		&cfg, identity, airplay.NewPairingStore(), nil, listener, airplay.NewMediaEngine(&cfg, nil, nil, nil), nil,
 	)
-	listener := ctrl.sessionListener(1).(*airplay.ListenerAdapter)
 	listener.OnSessionActiveFn(airSess)
 
 	if len(observed) != 1 || observed[0] != "192.168.50.88" {
@@ -937,5 +937,222 @@ func TestStaleOpenClosesStreamBeforeNextGenerationStarts(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("second open did not start")
+	}
+}
+
+func TestPreRecordTCPCloseClearsFirstTCPAndRecovers(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 2)
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, repeatBlockingUplink{entered},
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+
+	c.mu.Lock()
+	c.started = true
+	c.displayRequested = true
+	c.generation = 1
+	c.mu.Unlock()
+
+	listener := c.sessionListener(1)
+	airSess := airplay.NewSession(
+		stubPeerConn{remote: &net.TCPAddr{IP: net.ParseIP("192.168.50.88"), Port: 54321}},
+		&cfg, identity, airplay.NewPairingStore(), nil, listener, airplay.NewMediaEngine(&cfg, nil, nil, nil), nil,
+	)
+	listener.OnTCPAccepted(airSess)
+	airSess.Close()
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("closing pre-RECORD AirPlay TCP session did not recover controller")
+	}
+	c.mu.Lock()
+	gen := c.generation
+	firstTCPGen := c.firstTCPGeneration
+	tcpCount := len(c.tcpSessions)
+	c.mu.Unlock()
+	if gen != 2 || firstTCPGen != 0 || tcpCount != 0 {
+		t.Fatalf("after pre-RECORD close: gen=%d firstTCPGen=%d tcpCount=%d", gen, firstTCPGen, tcpCount)
+	}
+}
+
+func TestActiveSessionCloseResetsStreamingAndRecovers(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 2)
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, repeatBlockingUplink{entered},
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, session, NewSink(session), nil, nil)
+	defer c.Close()
+
+	avcC := []byte{0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x28, 0x01, 0x00, 0x02, 0x68, 0xCE}
+	if !session.Video().Configure(airplay.StreamScreenMain, 1, avcC) {
+		t.Fatal("failed to configure test H.264")
+	}
+	session.SetStreaming(true)
+	session.SetVideoActive(true)
+
+	c.mu.Lock()
+	c.started = true
+	c.displayRequested = true
+	c.generation = 1
+	c.mu.Unlock()
+
+	listener := c.sessionListener(1)
+	airSess := airplay.NewSession(
+		stubPeerConn{remote: &net.TCPAddr{IP: net.ParseIP("192.168.50.88"), Port: 54321}},
+		&cfg, identity, airplay.NewPairingStore(), nil, listener, airplay.NewMediaEngine(&cfg, nil, nil, nil), nil,
+	)
+	listener.OnTCPAccepted(airSess)
+	listener.OnSessionActive(airSess)
+	airSess.Close()
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("closing active AirPlay session did not recover controller")
+	}
+	if session.Streaming() || session.VideoActive() || session.Video().Active() {
+		t.Fatalf("session video state not cleared: streaming=%t videoActive=%t configActive=%t",
+			session.Streaming(), session.VideoActive(), session.Video().Active())
+	}
+	c.mu.Lock()
+	gen := c.generation
+	c.mu.Unlock()
+	if gen != 2 {
+		t.Fatalf("generation = %d, want 2", gen)
+	}
+}
+
+func TestOnReadyArmsWatchdogOnlyWhenDisplayRequested(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, fakeUplink{},
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+
+	// Exercise the exact callback contract used in runWireless: idle stays unarmed.
+	c.mu.Lock()
+	c.generation = 1
+	c.displayRequested = false
+	shouldArm := c.displayRequested
+	c.preparedReady = true
+	c.preparedAt = time.Now()
+	c.mu.Unlock()
+	if shouldArm {
+		c.armStartWatchdog(1, 30*time.Millisecond, "iPhone did not offer CarPlay availability (0x4300)")
+	}
+	c.mu.Lock()
+	idleTimer := c.firstTCPTimer
+	c.mu.Unlock()
+	if idleTimer != nil {
+		t.Fatal("idle preconnect must not arm startup watchdog")
+	}
+
+	// Active display request must arm the watchdog.
+	c.mu.Lock()
+	c.displayRequested = true
+	shouldArm = c.displayRequested
+	c.mu.Unlock()
+	if shouldArm {
+		c.armStartWatchdog(1, 30*time.Millisecond, "iPhone did not offer CarPlay availability (0x4300)")
+	}
+	c.mu.Lock()
+	activeTimer := c.firstTCPTimer
+	c.mu.Unlock()
+	if activeTimer == nil {
+		t.Fatal("OnReady with displayRequested=true must arm startup watchdog")
+	}
+	activeTimer.Stop()
+}
+
+func TestEnsureConnectionDoesNotDisruptActiveBringUpAndWakesIdle(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 2)
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, repeatBlockingUplink{entered},
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, web.NewSession(nil, 1280, 720), nil, nil, nil)
+	defer c.Close()
+
+	// Idle controller should start bring-up.
+	if msg := c.EnsureConnection(); msg != "正在启动蓝牙与无线 CarPlay 连接" {
+		t.Fatalf("idle EnsureConnection = %q", msg)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("EnsureConnection did not start idle bring-up")
+	}
+	// In-flight bring-up must NOT be disrupted.
+	if msg := c.EnsureConnection(); msg != "CarPlay 正在连接中，请稍候" {
+		t.Fatalf("in-flight EnsureConnection = %q", msg)
+	}
+	c.mu.Lock()
+	gen := c.generation
+	c.mu.Unlock()
+	if gen != 1 {
+		t.Fatalf("EnsureConnection disrupted in-flight bring-up: generation=%d, want 1", gen)
+	}
+}
+
+func TestForceReconnectTearsDownActiveSession(t *testing.T) {
+	cfg := airplay.DefaultConfig("device")
+	identity, err := airplay.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 2)
+	session := web.NewSession(nil, 1280, 720)
+	defer session.Close()
+	c := NewController(&cfg, identity, airplay.NewPairingStore(), stubMfi{}, repeatBlockingUplink{entered},
+		&fakeOpener{}, fakeHotspot{addr: net.IPv4(127, 0, 0, 1)}, session, NewSink(session), nil, nil)
+	defer c.Close()
+
+	airSess := airplay.NewSession(
+		stubPeerConn{remote: &net.TCPAddr{IP: net.ParseIP("192.168.50.88"), Port: 54321}},
+		&cfg, identity, airplay.NewPairingStore(), nil, &airplay.ListenerAdapter{}, airplay.NewMediaEngine(&cfg, nil, nil, nil), nil,
+	)
+	c.mu.Lock()
+	c.started = true
+	c.displayRequested = true
+	c.generation = 1
+	c.activeSession = airSess
+	c.mu.Unlock()
+	session.SetStreaming(true)
+	session.SetVideoActive(true)
+
+	if msg := c.ForceReconnect(); msg != "正在强制重新连接蓝牙与无线 CarPlay" {
+		t.Fatalf("ForceReconnect = %q", msg)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("ForceReconnect did not restart bring-up")
+	}
+	if !airSess.IsClosed() {
+		t.Fatal("ForceReconnect did not close active AirPlay session")
+	}
+	if session.Streaming() || session.VideoActive() {
+		t.Fatal("ForceReconnect did not clear streaming/video state")
+	}
+	c.mu.Lock()
+	gen := c.generation
+	c.mu.Unlock()
+	if gen != 2 {
+		t.Fatalf("generation = %d, want 2", gen)
 	}
 }
