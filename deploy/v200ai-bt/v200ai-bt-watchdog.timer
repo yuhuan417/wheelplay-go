@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Bluetooth HCI UART health every 30s
+After=v200ai-bt-late.service bluetooth.service
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

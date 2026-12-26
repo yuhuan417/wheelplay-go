@@ -73,6 +73,26 @@ sdptool browse AA:BB:CC:DD:EE:FF | grep -B2 -A6 -i 'deca\|iap\|wireless'
 若需兼容特定环境的预绑定 tty，也可把 `--bt-address` 设为 `/dev/rfcommN`；此
 模式由系统提供设备节点。
 
+### V200-AI 蓝牙串口稳定性与自愈
+
+V200-AI 的 `ttyS1`（24 MHz 时钟、无 DMA 16550A）跑 1.5 Mbps 时，在 `bnep0`
+并发流量下可能触发 HCI H4 帧失步（`Frame reassembly failed`）并永久卡死
+`hci0`。[`v200ai-bt/`](v200ai-bt/) 目录保存了对应的实机配置与看门狗脚本：
+
+- `v200ai-bt-baud.conf`：将 `hci_uart` 运行速率降为 `750000`（24 MHz/16/2 精确整数分频，零误差），保留 `v200ai_no_sleep=1`。
+- `v200ai-bt-late.sh`：在蓝牙补丁就绪后动态将 `ttyS1` IRQ 绑定到 CPU 1，与 CPU 0 上的 Wi-Fi SDIO / eMMC 中断隔离。
+- `v200ai-bt-watchdog.{sh,service,timer}`：每 30 秒通过 `journalctl` 游标增量检查 H4 失步、`link tx timeout`、`bnep0 NETDEV WATCHDOG` 并做 `hcitool` 主动探活；仅 `bnep0` 僵尸时软断开重连 PAN，`hci0` 卡死时重载 `hci_uart` 并执行 `sdio-reset.sh` 恢复 Wi-Fi。内置活跃 CarPlay（`:7000`）会话保护、120 秒冷却、30 分钟最多 3 次限频及 `v200ai-bt-late.service` 活跃校验。
+
+```bash
+install -m 644 v200ai-bt/v200ai-bt-baud.conf /etc/modprobe.d/
+install -m 755 v200ai-bt/v200ai-bt-late.sh v200ai-bt/v200ai-bt-watchdog.sh /usr/local/bin/
+install -m 644 v200ai-bt/v200ai-bt-watchdog.service v200ai-bt/v200ai-bt-watchdog.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now v200ai-bt-watchdog.timer
+```
+
+注意：V200-AI 上的 BCM4335 在软件 `reboot` 时可能跳过 SDIO 枚举，使变更生效或重启请物理断电冷启动。
+
 ### AP 客户端 NAT
 
 AP 客户端通过现有蓝牙 PAN 上公网。沿用系统的 `bt-tether.sh`，在 `bnep0`

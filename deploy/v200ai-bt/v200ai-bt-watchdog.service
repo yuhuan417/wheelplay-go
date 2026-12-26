@@ -1,0 +1,8 @@
+[Unit]
+Description=V200-AI Bluetooth HCI UART health watchdog
+After=v200ai-bt-late.service bluetooth.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90
+ExecStart=/usr/local/bin/v200ai-bt-watchdog.sh check
